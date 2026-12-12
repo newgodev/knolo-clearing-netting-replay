@@ -248,18 +248,7 @@ export async function collectProofBundle() {
     assert.equal(mounted.stateRoot, pin.stateRoot, `${key}: mounted stateRoot mismatch`);
     assert.equal(packBytes.length, pin.bytes, `${key}: pack byte length mismatch`);
 
-    const objects = {};
-    const sortedObjects = [...mounted.objects].sort((a, b) => a.id.localeCompare(b.id));
-    for (const obj of sortedObjects) {
-      const rawBytes =
-        Buffer.isBuffer(obj.bytes) || obj.bytes instanceof Uint8Array
-          ? Buffer.from(obj.bytes)
-          : Buffer.from(String(obj.content ?? obj.text ?? ''), 'utf8');
-      objects[obj.id] = {
-        byteLength: rawBytes.length,
-        content: rawBytes.toString('utf8'),
-      };
-    }
+    assert.equal(mounted.objects.length, pin.chunks, `${key}: mounted chunk count mismatch`);
 
     packs[key] = {
       key,
@@ -270,7 +259,6 @@ export async function collectProofBundle() {
       bytes: packBytes.length,
       chunks: pin.chunks,
       base64: packBytes.toString('base64'),
-      objects,
     };
   }
 

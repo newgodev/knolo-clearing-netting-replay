@@ -1049,7 +1049,7 @@ pre.json-view {
           Cryptographic Receipt Verification vs. Fail-Closed Host Gate
         </h2>
         <p class="panel-desc">
-          Select any pinned edition, valid-receipt abstention trap, or live tamper test. Pure-JS SHA-256 recomputes the <span class="mono">.v5</span> pack hash, raw receipt <span class="mono">bundleSha256</span>, binary <span class="mono">KNLOV5</span> superblock (<span class="mono">knolo:superblock:v1</span>), all 3 <span class="mono">KSEG</span> segment digests (<span class="mono">knolo:segment:v1</span>), and live <span class="mono">commitDigest &rarr; stateRoot</span> directly from embedded bytes.
+          Select any pinned edition, valid-receipt abstention trap, or live tamper test. Pure-JS SHA-256 + canonical CBOR live-mounts the embedded <span class="mono">.v5</span> image directly in your browser — verifying <span class="mono">byteSha256</span>, <span class="mono">KNLOV5</span> superblock (<span class="mono">knolo:superblock:v1</span>), all 3 <span class="mono">KSEG</span> segment digests (<span class="mono">knolo:segment:v1</span>), <span class="mono">COMMIT &rarr; OBJECT/EVENT</span> digests + <span class="mono">objectRoot</span>/<span class="mono">eventRoot</span>, <span class="mono">commitDigest &rarr; stateRoot</span>, and raw receipt <span class="mono">bundleSha256</span>.
         </p>
       </div>
     </div>
@@ -1065,9 +1065,9 @@ pre.json-view {
 
     <div class="tabs">
       <div class="tab-bar" role="tablist" aria-label="Forensic Evidence Inspector">
-        <button id="tab-btn-chunks" class="tab-btn active" type="button" data-tab="chunks" role="tab" aria-selected="true" aria-controls="evidence-tab-body">Mounted Rule Chunks (Parsed Live)</button>
-        <button id="tab-btn-cli" class="tab-btn" type="button" data-tab="cli" role="tab" aria-selected="false" aria-controls="evidence-tab-body">@knolo/cli Verify &amp; Cite Output</button>
-        <button id="tab-btn-receipt" class="tab-btn" type="button" data-tab="receipt" role="tab" aria-selected="false" aria-controls="evidence-tab-body">Redacted Receipt Bundle JSON</button>
+        <button id="tab-btn-chunks" class="tab-btn active" type="button" data-tab="chunks" role="tab" aria-selected="true" tabindex="0" aria-controls="evidence-tab-body">Mounted Rule Chunks (Parsed Live)</button>
+        <button id="tab-btn-cli" class="tab-btn" type="button" data-tab="cli" role="tab" aria-selected="false" tabindex="-1" aria-controls="evidence-tab-body">@knolo/cli Verify &amp; Cite Output</button>
+        <button id="tab-btn-receipt" class="tab-btn" type="button" data-tab="receipt" role="tab" aria-selected="false" tabindex="-1" aria-controls="evidence-tab-body">Redacted Receipt Bundle JSON</button>
       </div>
       <div class="tab-body" id="evidence-tab-body" role="tabpanel" aria-labelledby="tab-btn-chunks"></div>
     </div>
@@ -1190,15 +1190,11 @@ npm run replay</pre>
   'use strict';
 
   var REQUIRED_RULE_IDS = ['settlement-mode', 'reserve-floor', 'conservation-verdicts'];
-  var REQUIRED_RULE_ID_MAP = {
-    'settlement-mode': true,
-    'reserve-floor': true,
-    'conservation-verdicts': true,
-  };
-  var ALLOWED_SETTLEMENT_MODES = {
-    BILATERAL_SEQUENTIAL: true,
-    MULTILATERAL_SIMULTANEOUS: true,
-  };
+  var REQUIRED_RULE_ID_SET = new Set(REQUIRED_RULE_IDS);
+  var ALLOWED_SETTLEMENT_MODES = new Set([
+    'BILATERAL_SEQUENTIAL',
+    'MULTILATERAL_SIMULTANEOUS',
+  ]);
   var EXPECTED_VERDICT_SET = ['SETTLED', 'BLOCKED_GRIDLOCK', 'BLOCKED_SOLVENCY', 'ABSTAIN'];
   var MAX_ORACLE_PERMUTATION_LEGS = 8;
 
@@ -1211,7 +1207,9 @@ npm run replay</pre>
   var V5_SEGMENT_MAGIC = 'KSEG';
   var V5_SEGMENT_HEADER_SIZE = 48;
   var V5_DATA_START = V5_HEADER_SIZE + V5_SUPERBLOCK_SIZE * 2;
+  var V5_MAX_SEGMENT_SIZE = 512 * 1024 * 1024;
   var V5_MAX_SEGMENTS = 1024;
+  var V5_MAX_CBOR_DEPTH = 32;
   var V5_OBJECT_SEGMENT = 1;
   var V5_EVENT_SEGMENT = 2;
   var V5_COMMIT_SEGMENT = 3;
@@ -1394,6 +1392,45 @@ npm run replay</pre>
     return hi * 4294967296 + lo;
   }
 
+  function utf8FromBytes(bytes) {
+    if (typeof TextDecoder !== 'undefined') {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    }
+    var out = '';
+    var i = 0;
+    while (i < bytes.length) {
+      var b0 = bytes[i++];
+      if (b0 < 0x80) {
+        out += String.fromCharCode(b0);
+      } else if ((b0 & 0xe0) === 0xc0) {
+        if (i >= bytes.length) throw new Error('Invalid UTF-8 sequence');
+        var b1 = bytes[i++];
+        if ((b1 & 0xc0) !== 0x80) throw new Error('Invalid UTF-8 continuation');
+        var cp2 = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+        if (cp2 < 0x80) throw new Error('Overlong UTF-8 sequence');
+        out += String.fromCharCode(cp2);
+      } else if ((b0 & 0xf0) === 0xe0) {
+        if (i + 1 >= bytes.length) throw new Error('Invalid UTF-8 sequence');
+        var c1 = bytes[i++], c2 = bytes[i++];
+        if ((c1 & 0xc0) !== 0x80 || (c2 & 0xc0) !== 0x80) throw new Error('Invalid UTF-8 continuation');
+        var cp3 = ((b0 & 0x0f) << 12) | ((c1 & 0x3f) << 6) | (c2 & 0x3f);
+        if (cp3 < 0x800 || (cp3 >= 0xd800 && cp3 <= 0xdfff)) throw new Error('Invalid UTF-8 codepoint');
+        out += String.fromCharCode(cp3);
+      } else if ((b0 & 0xf8) === 0xf0) {
+        if (i + 2 >= bytes.length) throw new Error('Invalid UTF-8 sequence');
+        var d1 = bytes[i++], d2 = bytes[i++], d3 = bytes[i++];
+        if ((d1 & 0xc0) !== 0x80 || (d2 & 0xc0) !== 0x80 || (d3 & 0xc0) !== 0x80) throw new Error('Invalid UTF-8 continuation');
+        var cp4 = ((b0 & 0x07) << 18) | ((d1 & 0x3f) << 12) | ((d2 & 0x3f) << 6) | (d3 & 0x3f);
+        if (cp4 < 0x10000 || cp4 > 0x10ffff) throw new Error('Invalid UTF-8 codepoint');
+        cp4 -= 0x10000;
+        out += String.fromCharCode(0xd800 + (cp4 >> 10), 0xdc00 + (cp4 & 0x3ff));
+      } else {
+        throw new Error('Invalid UTF-8 lead byte');
+      }
+    }
+    return out;
+  }
+
   function digestDomain(domain, payload) {
     var prefix = utf8ToBytes('knolo:' + domain + ':v1\0');
     var combined = new Uint8Array(prefix.length + payload.length);
@@ -1402,15 +1439,216 @@ npm run replay</pre>
     return 'sha256-' + sha256Bytes(combined);
   }
 
+  // Exact mirror of @knolo/core/dist/cbor.js canonical CBOR codec (UTF-8 lexicographic map keys)
+  function compareUtf8(a, b) {
+    var aa = utf8ToBytes(a);
+    var bb = utf8ToBytes(b);
+    var minLen = aa.length < bb.length ? aa.length : bb.length;
+    for (var i = 0; i < minLen; i++) {
+      if (aa[i] !== bb[i]) return aa[i] - bb[i];
+    }
+    return aa.length - bb.length;
+  }
+
+  function bytesEqual(a, b) {
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function encodeCborLength(major, n, out) {
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new Error('V5 CBOR length must be a non-negative safe integer.');
+    }
+    if (n < 24) {
+      out.push((major << 5) | n);
+    } else if (n <= 0xff) {
+      out.push((major << 5) | 24, n);
+    } else if (n <= 0xffff) {
+      out.push((major << 5) | 25, (n >>> 8) & 0xff, n & 0xff);
+    } else if (n <= 0xffffffff) {
+      out.push((major << 5) | 26, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff);
+    } else {
+      var hi = Math.floor(n / 4294967296);
+      var lo = n >>> 0;
+      out.push(
+        (major << 5) | 27,
+        (hi >>> 24) & 0xff, (hi >>> 16) & 0xff, (hi >>> 8) & 0xff, hi & 0xff,
+        (lo >>> 24) & 0xff, (lo >>> 16) & 0xff, (lo >>> 8) & 0xff, lo & 0xff
+      );
+    }
+  }
+
+  function encodeCborValue(value, out, depth) {
+    var isContainer = Array.isArray(value) || (value !== null && typeof value === 'object' && !(value instanceof Uint8Array));
+    if (isContainer && depth > V5_MAX_CBOR_DEPTH) {
+      throw new Error('V5 CBOR nesting exceeds the limit.');
+    }
+    if (value === null) { out.push(0xf6); return; }
+    if (typeof value === 'boolean') { out.push(value ? 0xf5 : 0xf4); return; }
+    if (typeof value === 'string') {
+      var sb = utf8ToBytes(value);
+      encodeCborLength(3, sb.length, out);
+      for (var si = 0; si < sb.length; si++) out.push(sb[si]);
+      return;
+    }
+    if (value instanceof Uint8Array) {
+      encodeCborLength(2, value.length, out);
+      for (var bi = 0; bi < value.length; bi++) out.push(value[bi]);
+      return;
+    }
+    if (typeof value === 'number') {
+      if (!Number.isSafeInteger(value)) throw new Error('V5 CBOR numbers must be safe integers.');
+      if (value >= 0) encodeCborLength(0, value, out);
+      else encodeCborLength(1, -1 - value, out);
+      return;
+    }
+    if (Array.isArray(value)) {
+      encodeCborLength(4, value.length, out);
+      for (var ai = 0; ai < value.length; ai++) encodeCborValue(value[ai], out, depth + 1);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      var keys = Object.keys(value).sort(compareUtf8);
+      encodeCborLength(5, keys.length, out);
+      for (var ki = 0; ki < keys.length; ki++) {
+        encodeCborValue(keys[ki], out, depth + 1);
+        encodeCborValue(value[keys[ki]], out, depth + 1);
+      }
+      return;
+    }
+    throw new Error('Unsupported V5 CBOR value.');
+  }
+
+  function canonicalCbor(value) {
+    var out = [];
+    encodeCborValue(value, out, 1);
+    return new Uint8Array(out);
+  }
+
+  function decodeCanonicalCbor(bytes) {
+    var pos = 0;
+    function readByte() {
+      if (pos >= bytes.length) throw new Error('Truncated V5 CBOR value.');
+      return bytes[pos++];
+    }
+    function readLength(ai) {
+      if (ai < 24) return ai;
+      if (ai === 24) return readByte();
+      if (ai === 25) return readByte() * 256 + readByte();
+      if (ai === 26) {
+        return readByte() * 16777216 + readByte() * 65536 + readByte() * 256 + readByte();
+      }
+      if (ai === 27) {
+        var hi = readByte() * 16777216 + readByte() * 65536 + readByte() * 256 + readByte();
+        var lo = readByte() * 16777216 + readByte() * 65536 + readByte() * 256 + readByte();
+        if (hi > 0x1fffff) throw new Error('V5 CBOR integer exceeds safe range.');
+        return hi * 4294967296 + lo;
+      }
+      throw new Error('Indefinite-length V5 CBOR is not allowed.');
+    }
+    function readBytes(len) {
+      if (len > bytes.length - pos) throw new Error('Truncated V5 CBOR byte string.');
+      var slice = bytes.slice(pos, pos + len);
+      pos += len;
+      return slice;
+    }
+    function readVal(depth) {
+      var initial = readByte();
+      var major = initial >> 5;
+      var ai = initial & 31;
+      if ((major === 4 || major === 5) && depth > V5_MAX_CBOR_DEPTH) {
+        throw new Error('V5 CBOR nesting exceeds the limit.');
+      }
+      if (major === 0) return readLength(ai);
+      if (major === 1) {
+        var neg = -1 - readLength(ai);
+        if (!Number.isSafeInteger(neg)) throw new Error('V5 CBOR negative integer exceeds safe range.');
+        return neg;
+      }
+      if (major === 2) return readBytes(readLength(ai));
+      if (major === 3) return utf8FromBytes(readBytes(readLength(ai)));
+      if (major === 4) {
+        var arrLen = readLength(ai);
+        if (arrLen > bytes.length - pos) throw new Error('Truncated V5 CBOR array.');
+        var arr = new Array(arrLen);
+        for (var i = 0; i < arrLen; i++) arr[i] = readVal(depth + 1);
+        return arr;
+      }
+      if (major === 5) {
+        var mapLen = readLength(ai);
+        if (mapLen > Math.floor((bytes.length - pos) / 2)) throw new Error('Truncated V5 CBOR map.');
+        var map = Object.create(null);
+        for (var j = 0; j < mapLen; j++) {
+          var key = readVal(depth + 1);
+          if (typeof key !== 'string') throw new Error('V5 CBOR map key must be text.');
+          if (Object.prototype.hasOwnProperty.call(map, key)) throw new Error('Duplicate V5 CBOR map key.');
+          map[key] = readVal(depth + 1);
+        }
+        return map;
+      }
+      if (major === 7 && ai === 20) return false;
+      if (major === 7 && ai === 21) return true;
+      if (major === 7 && ai === 22) return null;
+      throw new Error('Unsupported V5 CBOR value.');
+    }
+    var decoded = readVal(1);
+    if (pos !== bytes.length) throw new Error('Trailing bytes in V5 CBOR payload.');
+    if (!bytesEqual(canonicalCbor(decoded), bytes)) throw new Error('Non-canonical V5 CBOR payload.');
+    return decoded;
+  }
+
+  function asV5Record(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v) || v instanceof Uint8Array) {
+      throw new Error('Expected V5 CBOR map.');
+    }
+    return v;
+  }
+
+  function asV5String(v) {
+    if (typeof v !== 'string') throw new Error('Expected V5 text value.');
+    return v;
+  }
+
+  function asV5SafeInt(v) {
+    if (typeof v !== 'number' || !Number.isSafeInteger(v)) throw new Error('Expected V5 safe integer.');
+    return v;
+  }
+
+  function asV5Digest(v) {
+    var s = asV5String(v);
+    if (!/^sha256-[0-9a-f]{64}$/.test(s)) throw new Error('Invalid V5 digest.');
+    return s;
+  }
+
+  function asV5DigestArray(v) {
+    if (!Array.isArray(v)) throw new Error('Expected V5 digest array.');
+    return v.map(asV5Digest);
+  }
+
+  function asV5DigestRecord(v) {
+    var rec = asV5Record(v);
+    var out = Object.create(null);
+    var keys = Object.keys(rec);
+    for (var i = 0; i < keys.length; i++) out[keys[i]] = asV5Digest(rec[keys[i]]);
+    return out;
+  }
+
+  function v5Fail(msg) {
+    return { ok: false, error: msg, stateRoot: null, commitDigest: null, commit: null, segments: [], objects: null, objectCount: 0, eventCount: 0 };
+  }
+
   function verifyKnowledgeImageV5Binary(bytes) {
     if (!(bytes instanceof Uint8Array) || bytes.length < V5_DATA_START) {
-      return { ok: false, error: 'Invalid V5 image: truncated header/superblocks.', stateRoot: null, commitDigest: null, segments: [] };
+      return v5Fail('Invalid V5 image: truncated header/superblocks.');
     }
     if (bytesToAscii(bytes, 0, 8) !== V5_MAGIC) {
-      return { ok: false, error: 'Invalid V5 image magic (expected KNLOV5\\0\\0).', stateRoot: null, commitDigest: null, segments: [] };
+      return v5Fail('Invalid V5 image magic (expected KNLOV5\\0\\0).');
     }
     if (readU16LE(bytes, 8) !== V5_VERSION || readU16LE(bytes, 12) !== V5_SUPERBLOCK_SIZE) {
-      return { ok: false, error: 'Unsupported V5 image header version or superblock size.', stateRoot: null, commitDigest: null, segments: [] };
+      return v5Fail('Unsupported V5 image header version or superblock size.');
     }
 
     var candidates = [];
@@ -1425,6 +1663,7 @@ npm run replay</pre>
         generation < 0 ||
         commitOffset < V5_DATA_START ||
         commitLength < V5_SEGMENT_HEADER_SIZE ||
+        !Number.isSafeInteger(commitOffset + commitLength) ||
         commitOffset + commitLength > bytes.length
       ) {
         continue;
@@ -1442,21 +1681,21 @@ npm run replay</pre>
       });
     }
     if (candidates.length === 0) {
-      return { ok: false, error: 'No valid V5 superblock (knolo:superblock:v1 digest check failed).', stateRoot: null, commitDigest: null, segments: [] };
+      return v5Fail('No valid V5 superblock (knolo:superblock:v1 digest check failed).');
     }
 
     var segments = [];
-    var seenKinds = {};
+    var seenKinds = Object.create(null);
     var offset = V5_DATA_START;
     while (offset < bytes.length) {
       if (segments.length >= V5_MAX_SEGMENTS) {
-        return { ok: false, error: 'V5 image exceeds segment limit.', stateRoot: null, commitDigest: null, segments: [] };
+        return v5Fail('V5 image exceeds segment limit.');
       }
       if (bytes.length - offset < V5_SEGMENT_HEADER_SIZE) {
-        return { ok: false, error: 'Invalid V5 KSEG segment header bounds.', stateRoot: null, commitDigest: null, segments: [] };
+        return v5Fail('Invalid V5 KSEG segment header bounds.');
       }
       if (bytesToAscii(bytes, offset, offset + 4) !== V5_SEGMENT_MAGIC) {
-        return { ok: false, error: 'Invalid V5 KSEG segment magic at offset ' + offset + '.', stateRoot: null, commitDigest: null, segments: [] };
+        return v5Fail('Invalid V5 KSEG segment magic at offset ' + offset + '.');
       }
       var kind = bytes[offset + 4];
       var schema = bytes[offset + 5];
@@ -1468,19 +1707,24 @@ npm run replay</pre>
         kind !== V5_COMMIT_SEGMENT &&
         kind < V5_OPTIONAL_SEGMENT_MIN
       ) {
-        return { ok: false, error: 'Unknown non-optional V5 segment kind ' + kind + '.', stateRoot: null, commitDigest: null, segments: [] };
+        return v5Fail('Unknown non-optional V5 segment kind ' + kind + '.');
       }
       if (kind <= V5_COMMIT_SEGMENT && schema !== 1) {
-        return { ok: false, error: 'Unsupported required V5 segment schema ' + kind + '/' + schema + '.', stateRoot: null, commitDigest: null, segments: [] };
+        return v5Fail('Unsupported required V5 segment schema ' + kind + '/' + schema + '.');
       }
       if (seenKinds[kind] && kind < V5_OPTIONAL_SEGMENT_MIN) {
-        return { ok: false, error: 'Duplicate required V5 segment kind ' + kind + '.', stateRoot: null, commitDigest: null, segments: [] };
+        return v5Fail('Duplicate required V5 segment kind ' + kind + '.');
       }
       if (flags !== 0) {
-        return { ok: false, error: 'Unsupported compressed V5 segment flags ' + flags + ' in browser verifier.', stateRoot: null, commitDigest: null, segments: [] };
+        return v5Fail('Unsupported compressed V5 segment flags ' + flags + ' in browser verifier.');
       }
-      if (payloadLength < 0 || offset + V5_SEGMENT_HEADER_SIZE + payloadLength > bytes.length) {
-        return { ok: false, error: 'Invalid V5 KSEG segment length at offset ' + offset + '.', stateRoot: null, commitDigest: null, segments: [] };
+      if (
+        payloadLength < 0 ||
+        payloadLength > V5_MAX_SEGMENT_SIZE ||
+        !Number.isSafeInteger(offset + V5_SEGMENT_HEADER_SIZE + payloadLength) ||
+        offset + V5_SEGMENT_HEADER_SIZE + payloadLength > bytes.length
+      ) {
+        return v5Fail('Invalid V5 KSEG segment length at offset ' + offset + '.');
       }
       var segLength = V5_SEGMENT_HEADER_SIZE + payloadLength;
       var payload = bytes.subarray(offset + V5_SEGMENT_HEADER_SIZE, offset + segLength);
@@ -1488,13 +1732,7 @@ npm run replay</pre>
       var computedSegDigest = digestDomain('segment', payload);
       if (storedSegDigest !== computedSegDigest) {
         var kindLabel = kind === V5_OBJECT_SEGMENT ? 'OBJECT' : kind === V5_EVENT_SEGMENT ? 'EVENT' : kind === V5_COMMIT_SEGMENT ? 'COMMIT' : 'OPT_' + kind;
-        return {
-          ok: false,
-          error: 'V5 KSEG ' + kindLabel + ' segment digest mismatch (knolo:segment:v1 failed at offset ' + offset + ').',
-          stateRoot: null,
-          commitDigest: null,
-          segments: [],
-        };
+        return v5Fail('V5 KSEG ' + kindLabel + ' segment digest mismatch (knolo:segment:v1 failed at offset ' + offset + ').');
       }
       seenKinds[kind] = true;
       segments.push({
@@ -1511,7 +1749,7 @@ npm run replay</pre>
     }
 
     if (offset !== bytes.length) {
-      return { ok: false, error: 'Invalid V5 segment alignment.', stateRoot: null, commitDigest: null, segments: [] };
+      return v5Fail('Invalid V5 segment alignment.');
     }
     var objSeg = null, evtSeg = null, commitSeg = null;
     for (var si = 0; si < segments.length; si++) {
@@ -1520,10 +1758,43 @@ npm run replay</pre>
       else if (segments[si].kind === V5_COMMIT_SEGMENT) commitSeg = segments[si];
     }
     if (!objSeg || !evtSeg || !commitSeg) {
-      return { ok: false, error: 'V5 image is missing a required KSEG segment (OBJECT/EVENT/COMMIT).', stateRoot: null, commitDigest: null, segments: [] };
+      return v5Fail('V5 image is missing a required KSEG segment (OBJECT/EVENT/COMMIT).');
     }
 
     var commitPayload = bytes.subarray(commitSeg.offset + V5_SEGMENT_HEADER_SIZE, commitSeg.offset + commitSeg.length);
+    var objPayload = bytes.subarray(objSeg.offset + V5_SEGMENT_HEADER_SIZE, objSeg.offset + objSeg.length);
+    var evtPayload = bytes.subarray(evtSeg.offset + V5_SEGMENT_HEADER_SIZE, evtSeg.offset + evtSeg.length);
+
+    var commit;
+    try {
+      var rawCommit = asV5Record(decodeCanonicalCbor(commitPayload));
+      commit = {
+        version: asV5SafeInt(rawCommit.version),
+        parents: asV5DigestArray(rawCommit.parents),
+        transactionRoot: asV5Digest(rawCommit.transactionRoot),
+        objectRoot: asV5Digest(rawCommit.objectRoot),
+        eventRoot: asV5Digest(rawCommit.eventRoot),
+        views: asV5DigestRecord(rawCommit.views),
+        schemaRoot: asV5Digest(rawCommit.schemaRoot),
+        policyRoot: asV5Digest(rawCommit.policyRoot),
+        runtimeContract: asV5Digest(rawCommit.runtimeContract),
+        sequence: asV5SafeInt(rawCommit.sequence),
+        actor: asV5String(rawCommit.actor),
+        objectSegmentDigest: asV5Digest(rawCommit.objectSegmentDigest),
+        eventSegmentDigest: asV5Digest(rawCommit.eventSegmentDigest),
+      };
+      if (
+        commit.version !== 1 ||
+        commit.sequence < 1 ||
+        commit.actor.length === 0 ||
+        new Set(commit.parents).size !== commit.parents.length
+      ) {
+        return v5Fail('Malformed V5 commit record.');
+      }
+    } catch (err) {
+      return v5Fail('Invalid V5 COMMIT CBOR: ' + (err instanceof Error ? err.message : String(err)));
+    }
+
     var liveCommitDigest = digestDomain('commit', commitPayload);
     var liveStateRoot = digestDomain('state', hexToBytes(liveCommitDigest.slice(7)));
 
@@ -1542,13 +1813,76 @@ npm run replay</pre>
       }
     }
     if (!active) {
-      return {
-        ok: false,
-        error: 'No V5 superblock points to the live verified COMMIT segment / stateRoot.',
-        stateRoot: null,
-        commitDigest: null,
-        segments: [],
-      };
+      return v5Fail('No V5 superblock points to the live verified COMMIT segment / stateRoot.');
+    }
+
+    if (commit.objectSegmentDigest !== objSeg.digest || commit.eventSegmentDigest !== evtSeg.digest) {
+      return v5Fail('V5 commit segment digest mismatch.');
+    }
+
+    // Live-mount and verify every OBJECT entry + objectRoot directly from the .v5 bytes
+    var liveObjects = Object.create(null);
+    var objectIds = [];
+    try {
+      var rawObjects = decodeCanonicalCbor(objPayload);
+      if (!Array.isArray(rawObjects)) throw new Error('Invalid V5 object segment.');
+      for (var oi = 0; oi < rawObjects.length; oi++) {
+        var oRec = asV5Record(rawObjects[oi]);
+        var oId = asV5Digest(oRec.id);
+        var oKind = asV5String(oRec.kind);
+        if (!(oRec.bytes instanceof Uint8Array)) throw new Error('Expected V5 object byte string.');
+        var oMeta = asV5Record(oRec.meta);
+        if (digestDomain('object', canonicalCbor({ kind: oKind, bytes: oRec.bytes, meta: oMeta })) !== oId) {
+          throw new Error('V5 object identity mismatch.');
+        }
+        objectIds.push(oId);
+        liveObjects[oId] = {
+          kind: oKind,
+          byteLength: oRec.bytes.length,
+          content: utf8FromBytes(oRec.bytes),
+        };
+      }
+      if (digestDomain('object-root', canonicalCbor(objectIds)) !== commit.objectRoot) {
+        return v5Fail('V5 object root mismatch.');
+      }
+    } catch (err) {
+      return v5Fail('Invalid V5 OBJECT CBOR: ' + (err instanceof Error ? err.message : String(err)));
+    }
+
+    // Verify every EVENT entry + eventRoot directly from the .v5 bytes
+    var eventIds = [];
+    try {
+      var rawEvents = decodeCanonicalCbor(evtPayload);
+      if (!Array.isArray(rawEvents)) throw new Error('Invalid V5 event segment.');
+      for (var ei = 0; ei < rawEvents.length; ei++) {
+        var eRec = asV5Record(rawEvents[ei]);
+        var eId = asV5Digest(eRec.id);
+        var eNorm = {
+          version: asV5SafeInt(eRec.version),
+          transactionId: asV5Digest(eRec.transactionId),
+          parents: asV5DigestArray(eRec.parents),
+          actor: asV5String(eRec.actor),
+          actorCounter: asV5SafeInt(eRec.actorCounter),
+          kind: asV5String(eRec.kind),
+          target: asV5Digest(eRec.target),
+          payload: asV5Digest(eRec.payload),
+          provenance: asV5Record(eRec.provenance),
+        };
+        if (
+          eNorm.version !== 1 ||
+          eNorm.actor.length === 0 ||
+          eNorm.actorCounter < 1 ||
+          digestDomain('event', canonicalCbor(eNorm)) !== eId
+        ) {
+          throw new Error('V5 event identity mismatch.');
+        }
+        eventIds.push(eId);
+      }
+      if (digestDomain('event-root', canonicalCbor(eventIds)) !== commit.eventRoot) {
+        return v5Fail('V5 event root mismatch.');
+      }
+    } catch (err) {
+      return v5Fail('Invalid V5 EVENT CBOR: ' + (err instanceof Error ? err.message : String(err)));
     }
 
     return {
@@ -1558,7 +1892,11 @@ npm run replay</pre>
       generation: active.generation,
       commitDigest: liveCommitDigest,
       stateRoot: liveStateRoot,
+      commit: commit,
       segments: segments,
+      objects: liveObjects,
+      objectCount: objectIds.length,
+      eventCount: eventIds.length,
     };
   }
 
@@ -1567,7 +1905,7 @@ npm run replay</pre>
     if (typeof chunkText !== 'string' || chunkText.length === 0) {
       throw new Error('Rule chunk content must be a non-empty string');
     }
-    var fields = {};
+    var fields = Object.create(null);
     var lines = chunkText.split(/\r?\n/);
     for (var i = 0; i < lines.length; i++) {
       var rawLine = lines[i];
@@ -1721,7 +2059,7 @@ npm run replay</pre>
     }
 
     var seenObjectIds = new Set();
-    var parsedByRuleId = {};
+    var parsedByRuleId = Object.create(null);
     var inspectedChunks = [];
     var editionId = null;
 
@@ -1739,17 +2077,19 @@ npm run replay</pre>
       seenObjectIds.add(span.objectId);
 
       var obj = objectsMap && Object.prototype.hasOwnProperty.call(objectsMap, span.objectId) ? objectsMap[span.objectId] : null;
-      if (!obj) {
+      if (!obj || typeof obj.content !== 'string') {
         return { ok: false, verdict: 'ABSTAIN', reason: 'UNKNOWN_RETURNED_OBJECT', detail: 'Object "' + span.objectId + '" referenced by receipt is absent from mounted image', pin: packPin, inspectedChunks: inspectedChunks };
       }
 
+      var actualByteLength = utf8ToBytes(obj.content).length;
       if (
         !Number.isSafeInteger(span.start) ||
         !Number.isSafeInteger(span.end) ||
         span.start !== 0 ||
-        span.end !== obj.byteLength
+        span.end !== actualByteLength ||
+        (obj.byteLength !== undefined && obj.byteLength !== actualByteLength)
       ) {
-        return { ok: false, verdict: 'ABSTAIN', reason: 'TRUNCATED_OBJECT_SPAN', detail: 'Returned span [' + span.start + ', ' + span.end + '] for ' + span.objectId + ' does not cover full chunk [0, ' + obj.byteLength + ']', pin: packPin, inspectedChunks: inspectedChunks };
+        return { ok: false, verdict: 'ABSTAIN', reason: 'TRUNCATED_OBJECT_SPAN', detail: 'Returned span [' + span.start + ', ' + span.end + '] for ' + span.objectId + ' does not cover full chunk [0, ' + actualByteLength + ']', pin: packPin, inspectedChunks: inspectedChunks };
       }
 
       var lower = obj.content.toLowerCase();
@@ -1766,7 +2106,7 @@ npm run replay</pre>
         return { ok: false, verdict: 'ABSTAIN', reason: 'MALFORMED_RULE_CHUNK', detail: err instanceof Error ? err.message : String(err), pin: packPin, inspectedChunks: inspectedChunks };
       }
 
-      if (!REQUIRED_RULE_ID_MAP[parsed.ruleId]) {
+      if (!REQUIRED_RULE_ID_SET.has(parsed.ruleId)) {
         return { ok: false, verdict: 'ABSTAIN', reason: 'UNSUPPORTED_RULE_ID', detail: 'Unrecognized normative RULE_ID "' + parsed.ruleId + '" cannot be ignored by a fail-closed host', editionId: parsed.editionId, pin: packPin, inspectedChunks: inspectedChunks };
       }
       if (editionId === null) {
@@ -1783,7 +2123,7 @@ npm run replay</pre>
         objectId: span.objectId,
         start: span.start,
         end: span.end,
-        byteLength: obj.byteLength,
+        byteLength: actualByteLength,
         fullSpanOk: true,
         content: obj.content,
         parsed: parsed,
@@ -1815,7 +2155,7 @@ npm run replay</pre>
       var verdictFields = parsedByRuleId['conservation-verdicts'].fields;
 
       var settlementMode = modeFields.SETTLEMENT_MODE;
-      if (!ALLOWED_SETTLEMENT_MODES[settlementMode]) {
+      if (!ALLOWED_SETTLEMENT_MODES.has(settlementMode)) {
         throw new Error('Unsupported SETTLEMENT_MODE "' + String(settlementMode) + '"');
       }
       var openingFloorRequired = parseStrictBoolean(modeFields.OPENING_FLOOR_REQUIRED, 'OPENING_FLOOR_REQUIRED');
@@ -1904,7 +2244,7 @@ npm run replay</pre>
     if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
       throw new Error('Rules object is required');
     }
-    if (!ALLOWED_SETTLEMENT_MODES[rules.settlementMode]) {
+    if (!ALLOWED_SETTLEMENT_MODES.has(rules.settlementMode)) {
       throw new Error('Unknown settlementMode: ' + String(rules.settlementMode));
     }
     if (typeof rules.openingFloorRequired !== 'boolean') {
@@ -2687,9 +3027,10 @@ npm run replay</pre>
     }
 
     // Gate 2..4: exact fail-closed mirror of src/rules.mjs extractRulesFromReceipt
+    // Rules & chunks are mounted 100% LIVE from the verified .v5 binary bytes (v5Live.objects)
     var extracted = validateReceiptAndExtractRules(
       bundleObj,
-      packRec.objects,
+      v5Live.objects,
       livePackSha256,
       v5Live.stateRoot,
       expectedPin,
@@ -2707,7 +3048,7 @@ npm run replay</pre>
     if (!pinMatchesExpected && extracted.reason === 'PIN_EDITION_MISMATCH') {
       var forensicPeek = validateReceiptAndExtractRules(
         bundleObj,
-        packRec.objects,
+        v5Live.objects,
         livePackSha256,
         v5Live.stateRoot,
         null,
@@ -2950,14 +3291,25 @@ npm run replay</pre>
     return params;
   }
 
-  function activeWorkingBatch(solForCredit) {
-    var b = cloneBatch(state.batchData);
-    if (state.injectOptimalCredit && solForCredit && solForCredit.optimalCreditAllocationCents) {
+  function buildBoostedBatch(batch, creditAlloc) {
+    var b = cloneBatch(batch);
+    if (creditAlloc) {
       for (var i = 0; i < b.reservesCents.length; i++) {
-        b.reservesCents[i] += solForCredit.optimalCreditAllocationCents[i];
+        var boosted = b.reservesCents[i] + creditAlloc[i];
+        if (!Number.isSafeInteger(boosted)) {
+          throw new Error('Safe integer overflow while injecting optimal credit into reserves[' + i + ']');
+        }
+        b.reservesCents[i] = boosted;
       }
     }
     return b;
+  }
+
+  function activeWorkingBatch(solForCredit) {
+    if (state.injectOptimalCredit && solForCredit && solForCredit.optimalCreditAllocationCents) {
+      return buildBoostedBatch(state.batchData, solForCredit.optimalCreditAllocationCents);
+    }
+    return cloneBatch(state.batchData);
   }
 
   // Strict canonical integer parser for playground inputs (zero silent fallbacks)
@@ -3244,9 +3596,10 @@ npm run replay</pre>
     var v5BinaryHtml;
     if (ev.v5Live.ok) {
       var segNames = ev.v5Live.segments.map(function (s) { return s.kindName; }).join(', ');
-      v5BinaryHtml = '<span class="badge badge-emerald">VERIFIED LIVE</span> ' +
+      v5BinaryHtml = '<span class="badge badge-emerald">MOUNTED LIVE</span> ' +
         '<span>KNLOV5 · Superblock ' + esc(ev.v5Live.activeSuperblock) + ' (gen ' + ev.v5Live.generation + ') · ' +
-        ev.v5Live.segments.length + '/' + ev.v5Live.segments.length + ' KSEG (' + esc(segNames) + ')</span>';
+        ev.v5Live.segments.length + '/' + ev.v5Live.segments.length + ' KSEG (' + esc(segNames) + ') · CBOR ' +
+        ev.v5Live.objectCount + ' obj / ' + ev.v5Live.eventCount + ' evt</span>';
     } else {
       v5BinaryHtml = '<span class="badge badge-rose">MOUNT REFUSED</span> <span style="color:#fda4af;">' + esc(ev.v5Live.error) + '</span>';
     }
@@ -3274,7 +3627,7 @@ npm run replay</pre>
           ? '<div class="callout callout-amber"><strong>Key Knolo Proof Point:</strong> <span class="mono">knolo receipt verify</span> returns <strong>ok: true</strong> here because the receipt and <span class="mono">.v5</span> bytes are genuinely untampered. Cryptographic retrieval integrity alone is NOT sufficient for settlement authorization.</div>'
           : (!ev.receiptVerified
             ? '<div class="callout callout-rose"><strong>Cryptographic Verification Failed:</strong> ' + esc(ev.cryptoFailureDetail) + '</div>'
-            : '<div class="callout callout-emerald"><strong>Live Browser Crypto Passed:</strong> Verified <span class="mono">.v5</span> byteSha256, <span class="mono">knolo:superblock:v1</span>, all 3 <span class="mono">KSEG</span> segments (<span class="mono">knolo:segment:v1</span>), <span class="mono">commitDigest &rarr; stateRoot</span>, and raw receipt <span class="mono">bundleSha256</span>. Run <span class="mono">npm run replay</span> for full <span class="mono">@knolo/cli</span> CBOR object/query/policy Merkle replay.</div>')));
+            : '<div class="callout callout-emerald"><strong>Live Browser .v5 Mount Passed:</strong> Verified <span class="mono">.v5</span> byteSha256, <span class="mono">knolo:superblock:v1</span>, all 3 <span class="mono">KSEG</span> segments (<span class="mono">knolo:segment:v1</span>), canonical CBOR <span class="mono">COMMIT &rarr; OBJECT/EVENT</span> digests + <span class="mono">objectRoot</span>/<span class="mono">eventRoot</span>, <span class="mono">commitDigest &rarr; stateRoot</span>, live-mounted chunks from <span class="mono">.v5</span> bytes, and raw receipt <span class="mono">bundleSha256</span>. Run <span class="mono">npm run replay</span> for full <span class="mono">@knolo/cli</span> receipt query/policy Merkle replay.</div>')));
 
     // Right Card: Layer 2 Independent Verifying Host
     var hostCard = document.getElementById('host-card');
@@ -3401,7 +3754,7 @@ npm run replay</pre>
         icon: ev.receiptVerified ? '✓' : '✗',
         title: '1. Cryptographic Receipt & .v5 Binary Integrity',
         detail: ev.receiptVerified
-          ? 'Passed live SHA-256 over .v5 bytes & receipt bundle, plus KNLOV5 superblock + 3/3 KSEG + commitDigest -> stateRoot; integrity=record-and-replay, decision=allow.'
+          ? 'Passed live SHA-256 over .v5 bytes & receipt bundle, plus full KNLOV5 live mount (superblock + 3/3 KSEG + canonical CBOR COMMIT/OBJECT/EVENT + objectRoot/eventRoot + commitDigest -> stateRoot); integrity=record-and-replay, decision=allow.'
           : ev.cryptoFailureDetail,
       },
       gate2,
@@ -3471,6 +3824,7 @@ npm run replay</pre>
       var active = btn.getAttribute('data-tab') === state.activeTab;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.setAttribute('tabindex', active ? '0' : '-1');
     });
     body.setAttribute('aria-labelledby', 'tab-btn-' + state.activeTab);
 
@@ -3534,9 +3888,13 @@ npm run replay</pre>
             v5BinaryVerified: ev.v5Live.ok,
             activeSuperblock: ev.v5Live.activeSuperblock,
             liveStateRoot: ev.liveStateRoot,
+            commitObjectRoot: ev.v5Live.commit ? ev.v5Live.commit.objectRoot : null,
+            commitEventRoot: ev.v5Live.commit ? ev.v5Live.commit.eventRoot : null,
             ksegSegmentsVerified: ev.v5Live.segments.map(function (s) { return s.kindName; }),
+            mountedObjectCount: ev.v5Live.objectCount,
+            mountedEventCount: ev.v5Live.eventCount,
             bundleSha256: ev.liveBundleSha256,
-            note: 'Browser verified .v5 byteSha256, knolo:superblock:v1, 3/3 KSEG knolo:segment:v1, commitDigest -> stateRoot, and raw receipt bundleSha256. Full @knolo/cli CBOR object/query/policy Merkle replay runs locally via npm run replay.',
+            note: 'Browser live-mounted .v5 bytes (byteSha256, knolo:superblock:v1, 3/3 KSEG knolo:segment:v1, canonical CBOR COMMIT/OBJECT/EVENT, objectSegmentDigest/eventSegmentDigest, objectRoot/eventRoot, commitDigest -> stateRoot, and live chunk extraction) plus raw receipt bundleSha256. Full @knolo/cli receipt query/policy Merkle replay runs locally via npm run replay.',
           },
         };
       } else {
@@ -3775,7 +4133,20 @@ npm run replay</pre>
       legsHtml;
   }
 
+  function syncFloorPinStatus(floorInputInvalid) {
+    var fpEl = document.getElementById('floor-pin-status');
+    if (!fpEl) return;
+    var floorEl = document.getElementById('input-floor');
+    var rawFloor = floorEl ? String(floorEl.value).trim() : String(state.floorCents);
+    var isPinned = !floorInputInvalid && state.floorCents === PINNED_FLOOR_CENTS && rawFloor === String(PINNED_FLOOR_CENTS);
+    fpEl.innerHTML = isPinned
+      ? '<span class="badge badge-emerald">Pinned from Receipt: ' + PINNED_FLOOR_CENTS + 'c</span>'
+      : '<button type="button" class="btn btn-sm" id="btn-reset-floor">Reset Floor to Pinned ' + PINNED_FLOOR_CENTS + 'c</button>';
+  }
+
   function renderPlaygroundFailClosed(errorMsg) {
+    state.injectOptimalCredit = false;
+
     var errBox = document.getElementById('playground-error');
     errBox.style.display = 'block';
     errBox.textContent = 'Fail-closed input validation rejected batch (ABSTAIN · INVALID_BATCH): ' + errorMsg;
@@ -3785,6 +4156,44 @@ npm run replay</pre>
     injectBtn.setAttribute('aria-pressed', 'false');
     injectBtn.className = 'btn btn-sm';
     injectBtn.textContent = 'Credit Disabled (Invalid Batch)';
+
+    // Clear stale credit badges, floor-pinned badge, and invalid pairwise net labels
+    for (var ri = 0; ri < state.batchData.members.length; ri++) {
+      var lbl = document.querySelector('[data-reserve-credit-idx="' + ri + '"]');
+      if (lbl) {
+        lbl.textContent = 'cents';
+        lbl.style.color = '';
+      }
+    }
+    var floorEl = document.getElementById('input-floor');
+    syncFloorPinStatus(Boolean(floorEl && floorEl.classList.contains('input-invalid')));
+
+    if (state.batchData.kind === 'three-bank-matrix') {
+      var pairs = [[0, 1], [1, 2], [2, 0]];
+      for (var pi = 0; pi < pairs.length; pi++) {
+        var cell = document.querySelector('[data-pair-net-row="' + pi + '"]');
+        if (!cell) continue;
+        var u = pairs[pi][0], v = pairs[pi][1];
+        var fwdEl = document.getElementById('input-mat-' + u + '-' + v);
+        var revEl = document.getElementById('input-mat-' + v + '-' + u);
+        var rowBad = Boolean(
+          (fwdEl && fwdEl.classList.contains('input-invalid')) ||
+          (revEl && revEl.classList.contains('input-invalid'))
+        );
+        if (rowBad) {
+          cell.textContent = 'invalid';
+          cell.style.color = '#fda4af';
+        } else if (fwdEl && revEl) {
+          var net = Number(fwdEl.value) - Number(revEl.value);
+          cell.style.color = '#bae6fd';
+          cell.textContent = net > 0
+            ? state.batchData.members[u] + ' -> ' + state.batchData.members[v] + ': ' + net + 'c'
+            : net < 0
+              ? state.batchData.members[v] + ' -> ' + state.batchData.members[u] + ': ' + (-net) + 'c'
+              : '0c (cancelled)';
+        }
+      }
+    }
 
     document.getElementById('svg-graph').innerHTML =
       '<div class="callout callout-rose" style="margin:0;"><strong>Topology Halted (ABSTAIN · INVALID_BATCH):</strong> ' + esc(errorMsg) + '</div>';
@@ -3827,10 +4236,21 @@ npm run replay</pre>
     var rulesB = Object.assign({}, RULES_ED_B_BASE, { reserveFloorCents: state.floorCents });
 
     var baseSolA, working, solA, solB, oracleA, oracleB, witnessA, witnessB;
+    var creditInjectionSafe = true;
     try {
       baseSolA = E.evaluateBatch(state.batchData, rulesA);
       if (baseSolA.minCreditCents === 0 && state.injectOptimalCredit) {
         state.injectOptimalCredit = false;
+      }
+      if (baseSolA.minCreditCents > 0) {
+        try {
+          var probeBoosted = buildBoostedBatch(state.batchData, baseSolA.optimalCreditAllocationCents);
+          E.evaluateBatch(probeBoosted, rulesA);
+          E.evaluateBatch(probeBoosted, rulesB);
+        } catch (probeErr) {
+          creditInjectionSafe = false;
+          state.injectOptimalCredit = false;
+        }
       }
       working = activeWorkingBatch(baseSolA);
       solA = E.evaluateBatch(working, rulesA);
@@ -3848,14 +4268,16 @@ npm run replay</pre>
 
     var injectBtn = document.getElementById('btn-inject-credit');
     var needsCredit = baseSolA.minCreditCents > 0;
-    injectBtn.disabled = !needsCredit && !state.injectOptimalCredit;
+    injectBtn.disabled = (!needsCredit && !state.injectOptimalCredit) || !creditInjectionSafe;
     injectBtn.setAttribute('aria-pressed', state.injectOptimalCredit ? 'true' : 'false');
     injectBtn.className = 'btn btn-sm ' + (state.injectOptimalCredit ? 'btn-emerald' : '');
     injectBtn.textContent = !needsCredit
       ? 'No Credit Needed (0c)'
-      : (state.injectOptimalCredit
-        ? '✓ Optimal Credit Injected (+' + baseSolA.minCreditCents + 'c)'
-        : '+ Inject Optimal Credit (+' + baseSolA.minCreditCents + 'c)');
+      : (!creditInjectionSafe
+        ? 'Credit Overflows Safe Int'
+        : (state.injectOptimalCredit
+          ? '✓ Optimal Credit Injected (+' + baseSolA.minCreditCents + 'c)'
+          : '+ Inject Optimal Credit (+' + baseSolA.minCreditCents + 'c)'));
 
     renderSvgGraph(working, solA, solB);
 
@@ -3879,6 +4301,7 @@ npm run replay</pre>
           if (cell) {
             var u = pairs[pi][0], v = pairs[pi][1];
             var net = state.batchData.matrixCents[u][v] - state.batchData.matrixCents[v][u];
+            cell.style.color = '#bae6fd';
             cell.textContent = net > 0
               ? state.batchData.members[u] + ' -> ' + state.batchData.members[v] + ': ' + net + 'c'
               : net < 0
@@ -3889,12 +4312,7 @@ npm run replay</pre>
       }
     }
 
-    var fpEl = document.getElementById('floor-pin-status');
-    if (fpEl) {
-      fpEl.innerHTML = state.floorCents === PINNED_FLOOR_CENTS
-        ? '<span class="badge badge-emerald">Pinned from Receipt: ' + PINNED_FLOOR_CENTS + 'c</span>'
-        : '<button type="button" class="btn btn-sm" id="btn-reset-floor">Reset Floor to Pinned ' + PINNED_FLOOR_CENTS + 'c</button>';
-    }
+    syncFloorPinStatus(false);
 
     // Divergence banner
     var divBanner = document.getElementById('divergence-banner');
@@ -4113,12 +4531,16 @@ npm run replay</pre>
     renderAll(false);
   });
   tabBar.addEventListener('keydown', function (ev) {
-    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
     var tabs = ['chunks', 'cli', 'receipt'];
     var idx = tabs.indexOf(state.activeTab);
     if (idx === -1) return;
+    var nextIdx = -1;
+    if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+    else if (ev.key === 'ArrowLeft') nextIdx = (idx + tabs.length - 1) % tabs.length;
+    else if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = tabs.length - 1;
+    else return;
     ev.preventDefault();
-    var nextIdx = (idx + (ev.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length;
     state.activeTab = tabs[nextIdx];
     renderAll(false);
     var nextBtn = document.getElementById('tab-btn-' + state.activeTab);
@@ -4158,9 +4580,12 @@ npm run replay</pre>
 
   document.getElementById('batch-inputs').addEventListener('click', function (ev) {
     if (ev.target && ev.target.id === 'btn-reset-floor') {
+      var floorInput = document.getElementById('input-floor');
+      if (floorInput) floorInput.value = String(PINNED_FLOOR_CENTS);
       state.floorCents = PINNED_FLOOR_CENTS;
       state.injectOptimalCredit = false;
-      renderAll(true);
+      validateAndSyncPlaygroundInputs();
+      renderAll(false);
     }
   });
 

@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { inspectKnowledgeImageV5 } from '@knolo/core';
+import { digestBytes, digestDomain, inspectKnowledgeImageV5, mountKnowledgeImageV5 } from '@knolo/core';
 import { buildViewerHtml, VIEWER_PATH } from './scripts/build-viewer.mjs';
 import { oracleEvaluateBatch, oracleVerifyCreditAllocation } from './src/oracle.mjs';
 import { CANONICAL_QUERY, extractRulesFromReceipt } from './src/rules.mjs';
@@ -65,11 +65,11 @@ function findMojibakeInJsStrings(code) {
       prevNonSpace = ')';
       continue;
     }
-    if (ch === '\'' || ch === '"') {
+    if (ch === '\'' || ch === '"' || ch === '`') {
       const quote = ch;
       let j = i + 1;
       let str = '';
-      while (j < code.length && code[j] !== quote && code[j] !== '\n') {
+      while (j < code.length && code[j] !== quote && (quote === '`' || code[j] !== '\n')) {
         if (code[j] === '\\' && j + 1 < code.length) {
           str += code[j] + code[j + 1];
           j += 2;
@@ -112,6 +112,7 @@ function loadEngineFromHtml(html) {
     Uint32Array,
     Int16Array,
     TextEncoder,
+    TextDecoder,
     Array,
     Object,
     Number,
@@ -170,12 +171,17 @@ test('Offline forensic viewer enforces strict CSP, zero external requests, zero 
   const nonScriptHtml = html.replace(/<script[\s\S]*?<\/script>/gi, '');
   assert.equal(nonScriptHtml.includes(' ? '), false, 'Non-script HTML must contain zero " ? " mojibake');
   for (const tag of extractScriptTags(html)) {
-    if (/application\/json/i.test(tag.attrs)) continue;
+    if (/application\/json/i.test(tag.attrs)) {
+      assert.equal(tag.body.includes(' ? '), false, 'Embedded proof bundle JSON must contain zero " ? " mojibake');
+      assert.equal(tag.body.includes('\uFFFD'), false, 'Embedded proof bundle JSON must contain zero U+FFFD');
+      continue;
+    }
     const hits = findMojibakeInJsStrings(tag.body);
     assert.deepEqual(hits, [], `Found mojibake " ? " or U+FFFD inside JS string literals: ${JSON.stringify(hits)}`);
   }
-  // Sanity-check that our mojibake scanner genuinely catches injected mojibake strings
+  // Sanity-check that our mojibake scanner genuinely catches injected single, double, and template literal mojibake
   assert.equal(findMojibakeInJsStrings("var x = 'R=' + r + 'c ? h=' + h;").length, 1);
+  assert.equal(findMojibakeInJsStrings('var y = `a ? b`;').length, 1);
 
   // Unified terminology: strictly Edition A / Edition B / Edition Incomplete (no Edition 1/2/3)
   assert.equal(/\bEd(?:ition)?\s*[123]\b/i.test(html), false, 'index.html must not use Edition 1/2/3 or Ed 1/2/3');
@@ -202,6 +208,7 @@ test('Every embedded SHA-256 pin, stateRoot, .v5 pack, receipt, and batch matche
     const diskBytes = await readFile(path.join(ROOT_DIR, pin.pack));
     const decodedBytes = Buffer.from(embeddedPack.base64, 'base64');
     assert.equal(Buffer.compare(decodedBytes, diskBytes), 0, `${editionKey}: embedded .v5 bytes differ from disk`);
+    assert.equal(embeddedPack.objects, undefined, `${editionKey}: pack must not duplicate pre-extracted objects JSON (mounted live from .v5 bytes)`);
     assert.equal(embeddedPack.sha256, pin.sha256);
     assert.equal(embeddedPack.stateRoot, pin.stateRoot);
     assert.equal(embeddedPack.bytes, diskBytes.length);
@@ -241,12 +248,18 @@ test('Live pure-JS .v5 binary superblock + KSEG + commit/stateRoot verifier matc
   for (const [key, pack] of Object.entries(bundle.packs)) {
     const bytes = E.base64ToBytes(pack.base64);
     const coreInfo = inspectKnowledgeImageV5(bytes);
+    const coreMounted = mountKnowledgeImageV5(bytes);
     const browserInfo = E.verifyKnowledgeImageV5Binary(bytes);
 
     assert.equal(browserInfo.ok, true, `${key}: browser .v5 verifier failed: ${browserInfo.error}`);
     assert.equal(browserInfo.activeSuperblock, coreInfo.activeSuperblock);
     assert.equal(browserInfo.stateRoot, coreInfo.stateRoot);
     assert.equal(browserInfo.commitDigest, coreInfo.commitDigest);
+    assert.equal(browserInfo.commit.objectRoot, coreMounted.commit.objectRoot);
+    assert.equal(browserInfo.commit.eventRoot, coreMounted.commit.eventRoot);
+    assert.equal(browserInfo.commit.policyRoot, coreMounted.commit.policyRoot);
+    assert.equal(browserInfo.objectCount, coreMounted.objects.length);
+    assert.equal(browserInfo.eventCount, coreMounted.events.length);
     assert.equal(browserInfo.segments.length, coreInfo.segments.length);
     for (let i = 0; i < coreInfo.segments.length; i++) {
       assert.equal(browserInfo.segments[i].kind, coreInfo.segments[i].kind);
@@ -254,6 +267,14 @@ test('Live pure-JS .v5 binary superblock + KSEG + commit/stateRoot verifier matc
       assert.equal(browserInfo.segments[i].length, coreInfo.segments[i].length);
       assert.equal(browserInfo.segments[i].payloadLength, coreInfo.segments[i].payloadLength);
       assert.equal(browserInfo.segments[i].digest, coreInfo.segments[i].digest);
+    }
+    // Live-mounted objects directly from .v5 bytes must match @knolo/core byte-for-byte
+    for (const obj of coreMounted.objects) {
+      const bObj = browserInfo.objects[obj.id];
+      assert.ok(bObj, `${key}: browser live mount missing object ${obj.id}`);
+      assert.equal(bObj.kind, obj.kind);
+      assert.equal(bObj.byteLength, obj.bytes.length);
+      assert.equal(bObj.content, Buffer.from(obj.bytes).toString('utf8'));
     }
 
     // Mutate header magic
@@ -275,6 +296,19 @@ test('Live pure-JS .v5 binary superblock + KSEG + commit/stateRoot verifier matc
         false,
         `${key}: corrupted KSEG kind=${seg.kind} payload must fail`
       );
+    }
+
+    // Adversarial forged OBJECT & EVENT KSEG segments with recomputed KSEG header digest (COMMIT untouched)
+    for (const forgedKind of [1, 2]) {
+      const seg = coreInfo.segments.find((s) => s.kind === forgedKind);
+      const forged = bytes.slice();
+      forged[seg.offset + 48 + Math.min(10, seg.payloadLength - 1)] ^= 0xff;
+      const newPayload = forged.subarray(seg.offset + 48, seg.offset + seg.length);
+      forged.set(digestBytes(digestDomain('segment', newPayload)), seg.offset + 16);
+      assert.throws(() => inspectKnowledgeImageV5(forged), /commit segment digest mismatch/);
+      const res = E.verifyKnowledgeImageV5Binary(forged);
+      assert.equal(res.ok, false, `${key}: forged KSEG kind=${forgedKind} with updated header digest must fail`);
+      assert.match(res.error, /commit segment digest mismatch/i);
     }
 
     // Mutate segment flags to non-zero (VQF1) -> fail closed
@@ -426,6 +460,9 @@ test('Embedded browser SHA-256, fail-closed host gates, and adversarial receipt 
   // 3. Adversarial receipt mutations on validateReceiptAndExtractRules vs Node src/rules.mjs
   const edBPack = bundle.packs['edition-b'];
   const edBBytes = await readFile(path.join(PROOF_DIR, 'edition-b.v5'));
+  const edBLive = E.verifyKnowledgeImageV5Binary(E.base64ToBytes(edBPack.base64));
+  assert.equal(edBLive.ok, true);
+  const edBObjects = Object.assign({}, edBLive.objects);
   const edBPin = { edition: 'edition-b', sha256: edBPack.sha256, stateRoot: edBPack.stateRoot };
   const baseBundle = JSON.parse(bundle.receipts['edition-b'].raw);
 
@@ -507,7 +544,7 @@ test('Embedded browser SHA-256, fail-closed host gates, and adversarial receipt 
     const nodeRes = extractRulesFromReceipt(mutated, edBBytes, { expectedPin: edBPin, verifyBundle: false });
     const browserRes = E.validateReceiptAndExtractRules(
       mutated,
-      edBPack.objects,
+      edBObjects,
       edBPack.sha256,
       edBPack.stateRoot,
       edBPin,
@@ -519,11 +556,11 @@ test('Embedded browser SHA-256, fail-closed host gates, and adversarial receipt 
     assert.equal(browserRes.reason, tc.expectedReason, `${tc.name}: browser reason drifted from Node`);
   }
 
-  // Synthetic chunk-level adversarial checks (UNSUPPORTED_RULE_ID, INCONSISTENT_EDITION_RULES, DUPLICATE_RULE_ID, INVALID_RULE_DIRECTIVES)
+  // Synthetic chunk-level adversarial checks (including Object.prototype property names!)
   const firstObjId = baseBundle.receipt.returned[0].objectId;
-  const origObj = edBPack.objects[firstObjId];
+  const origObj = edBObjects[firstObjId];
   const makeMutatedObjects = (newContent) => {
-    const copy = structuredClone(edBPack.objects);
+    const copy = structuredClone(edBObjects);
     const byteLen = Buffer.byteLength(newContent, 'utf8');
     copy[firstObjId] = { byteLength: byteLen, content: newContent };
     const bCopy = structuredClone(baseBundle);
@@ -531,11 +568,11 @@ test('Embedded browser SHA-256, fail-closed host gates, and adversarial receipt 
     return { objects: copy, bundleObj: bCopy };
   };
 
-  {
-    const { objects, bundleObj } = makeMutatedObjects(origObj.content.replace(/RULE_ID:\s*\S+/, 'RULE_ID: custom-rogue-rule'));
+  for (const rogueRuleId of ['custom-rogue-rule', 'toString', 'constructor', '__proto__']) {
+    const { objects, bundleObj } = makeMutatedObjects(origObj.content.replace(/RULE_ID:\s*\S+/, `RULE_ID: ${rogueRuleId}`));
     const res = E.validateReceiptAndExtractRules(bundleObj, objects, edBPack.sha256, edBPack.stateRoot, edBPin, CANONICAL_QUERY);
-    assert.equal(res.ok, false);
-    assert.equal(res.reason, 'UNSUPPORTED_RULE_ID');
+    assert.equal(res.ok, false, `RULE_ID=${rogueRuleId} must fail closed`);
+    assert.equal(res.reason, 'UNSUPPORTED_RULE_ID', `RULE_ID=${rogueRuleId} must return UNSUPPORTED_RULE_ID`);
   }
   {
     const secondObjId = baseBundle.receipt.returned[1].objectId;
@@ -546,19 +583,37 @@ test('Embedded browser SHA-256, fail-closed host gates, and adversarial receipt 
     assert.equal(res.reason, 'INCONSISTENT_EDITION_RULES');
   }
   {
-    const secondRuleId = E.parseRuleChunk(edBPack.objects[baseBundle.receipt.returned[1].objectId].content).ruleId;
+    const secondRuleId = E.parseRuleChunk(edBObjects[baseBundle.receipt.returned[1].objectId].content).ruleId;
     const { objects, bundleObj } = makeMutatedObjects(origObj.content.replace(/RULE_ID:\s*\S+/, `RULE_ID: ${secondRuleId}`));
     const res = E.validateReceiptAndExtractRules(bundleObj, objects, edBPack.sha256, edBPack.stateRoot, edBPin, CANONICAL_QUERY);
     assert.equal(res.ok, false);
     assert.equal(res.reason, 'DUPLICATE_RULE_ID');
   }
   {
+    // Prototype-property SETTLEMENT_MODE (constructor / toString) must fail closed with INVALID_RULE_DIRECTIVES
+    const modeIdx = baseBundle.receipt.returned.findIndex(
+      (s) => E.parseRuleChunk(edBObjects[s.objectId].content).ruleId === 'settlement-mode'
+    );
+    const modeId = baseBundle.receipt.returned[modeIdx].objectId;
+    for (const badMode of ['constructor', 'toString', 'UNKNOWN_MODE']) {
+      const copy = structuredClone(edBObjects);
+      const mutatedText = copy[modeId].content.replace(/SETTLEMENT_MODE:\s*\S+/, `SETTLEMENT_MODE: ${badMode}`);
+      const byteLen = Buffer.byteLength(mutatedText, 'utf8');
+      copy[modeId] = { byteLength: byteLen, content: mutatedText };
+      const bCopy = structuredClone(baseBundle);
+      bCopy.receipt.returned[modeIdx].end = byteLen;
+      const res = E.validateReceiptAndExtractRules(bCopy, copy, edBPack.sha256, edBPack.stateRoot, edBPin, CANONICAL_QUERY);
+      assert.equal(res.ok, false, `SETTLEMENT_MODE=${badMode} must fail closed`);
+      assert.equal(res.reason, 'INVALID_RULE_DIRECTIVES');
+    }
+  }
+  {
     // Locate reserve-floor chunk and set MAX_SINGLE_LEG_CENTS: 0 -> INVALID_RULE_DIRECTIVES
     const floorIdx = baseBundle.receipt.returned.findIndex(
-      (s) => E.parseRuleChunk(edBPack.objects[s.objectId].content).ruleId === 'reserve-floor'
+      (s) => E.parseRuleChunk(edBObjects[s.objectId].content).ruleId === 'reserve-floor'
     );
     const floorId = baseBundle.receipt.returned[floorIdx].objectId;
-    const copy = structuredClone(edBPack.objects);
+    const copy = structuredClone(edBObjects);
     const mutatedText = copy[floorId].content.replace(/MAX_SINGLE_LEG_CENTS:\s*\S+/, 'MAX_SINGLE_LEG_CENTS: 0');
     const byteLen = Buffer.byteLength(mutatedText, 'utf8');
     copy[floorId] = { byteLength: byteLen, content: mutatedText };
@@ -639,6 +694,8 @@ test('Browser solver & oracle match Node src/solver.mjs & src/oracle.mjs on outp
     { batch: { kind: 'three-bank-matrix', members: ['A', 'B', 'C'], reservesCents: [100.5, 100, 100], matrixCents: [[0, 0, 0], [0, 0, 0], [0, 0, 0]] }, rules: edA },
     { batch: { kind: 'three-bank-matrix', members: ['A', 'B', 'C'], reservesCents: [Number.MAX_SAFE_INTEGER, 100, 100], matrixCents: [[0, 0, 0], [10, 0, 0], [0, 0, 0]] }, rules: edA },
     { batch: { kind: 'three-bank-matrix', members: ['A', 'B', 'C'], reservesCents: [100, 100, 100], matrixCents: [[0, 0, 0], [0, 0, 0], [0, 0, 0]] }, rules: { ...edA, openingFloorRequired: false } },
+    { batch: { kind: 'three-bank-matrix', members: ['A', 'B', 'C'], reservesCents: [100, 100, 100], matrixCents: [[0, 0, 0], [0, 0, 0], [0, 0, 0]] }, rules: { ...edA, settlementMode: 'toString' } },
+    { batch: { kind: 'three-bank-matrix', members: ['A', 'B', 'C'], reservesCents: [100, 100, 100], matrixCents: [[0, 0, 0], [0, 0, 0], [0, 0, 0]] }, rules: { ...edA, settlementMode: 'constructor' } },
   ];
   for (const tc of invalidBatchCases) {
     assert.throws(() => evaluateBatch(tc.batch, tc.rules));
