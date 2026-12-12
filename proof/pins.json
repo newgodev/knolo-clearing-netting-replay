@@ -1,0 +1,39 @@
+{
+  "canonicalQuery": "clearing settlement rulebook requirement",
+  "license": "Apache-2.0",
+  "editions": {
+    "edition-a": {
+      "editionId": "bilateral-sequential-2026",
+      "title": "Edition A — Bilateral Pairwise Netting + Sequential Release",
+      "pack": "proof/edition-a.v5",
+      "policy": "proof/edition-a.policy.json",
+      "license": "Apache-2.0",
+      "sha256": "729b7413801ae3d702df3df7c19ad4ffc3009bf300baeb404e49f676fe1c40dc",
+      "stateRoot": "sha256-4c3685837e551b5af1f9967ccb89596016a45bd9b4349c6e8020fd2d96b0657f",
+      "bytes": 6817,
+      "chunks": 3
+    },
+    "edition-b": {
+      "editionId": "multilateral-ring-2026",
+      "title": "Edition B — Simultaneous Multilateral Ring Netting",
+      "pack": "proof/edition-b.v5",
+      "policy": "proof/edition-b.policy.json",
+      "license": "Apache-2.0",
+      "sha256": "57771a07883990d07b245938f4f6eba89d94e3de94426757b1450007219c9805",
+      "stateRoot": "sha256-4e8186477a0d84c308c784d628438e19dd07a5147e34d5f9c2af8f156e43c804",
+      "bytes": 6625,
+      "chunks": 3
+    },
+    "edition-incomplete": {
+      "editionId": "multilateral-incomplete-2026",
+      "title": "Edition Incomplete — Draft Omitting Reserve Floor Rule",
+      "pack": "proof/edition-incomplete.v5",
+      "policy": "proof/edition-incomplete.policy.json",
+      "license": "Apache-2.0",
+      "sha256": "951c2fb7b994fe83b719cad6ea2816b16be091398f7523d523249754ff6d73d3",
+      "stateRoot": "sha256-2d84f9f5a3b699515d5c388cd7eced1dc4fbfc0b4bf1b96eb66a912ae8e9387b",
+      "bytes": 4164,
+      "chunks": 2
+    }
+  }
+}

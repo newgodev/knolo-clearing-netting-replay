@@ -1,0 +1,12 @@
+{
+  "batchId": "BATCH-2026-Q4-FLAGSHIP-RING",
+  "kind": "three-bank-matrix",
+  "description": "3-bank bilateral clearing batch whose pairwise net obligations form a deadlocked cycle under Edition A (0/6 sequential orders, 10 cents unlock credit) yet settle atomically under Edition B (0 cents credit).",
+  "members": ["ALDER", "BIRCH", "CEDAR"],
+  "reservesCents": [110, 100, 95],
+  "matrixCents": [
+    [0, 105, 30],
+    [25, 0, 90],
+    [100, 15, 0]
+  ]
+}

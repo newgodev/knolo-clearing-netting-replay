@@ -1,0 +1,8 @@
+{
+  "batchId": "BATCH-2026-Q4-FOUR-BANK-RING",
+  "kind": "ring",
+  "description": "4-bank directed clearing ring deadlocked across all 24 sequential permutations under Edition A (12 cents unlock credit) yet atomically settled under Edition B (0 cents credit).",
+  "members": ["ALDER", "BIRCH", "CEDAR", "DOGWOOD"],
+  "reservesCents": [100, 98, 96, 94],
+  "ringLegsCents": [72, 70, 68, 66]
+}

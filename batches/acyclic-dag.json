@@ -1,0 +1,12 @@
+{
+  "batchId": "BATCH-2026-Q4-ACYCLIC-DAG",
+  "kind": "three-bank-matrix",
+  "description": "3-bank clearing batch whose pairwise net obligations form an acyclic DAG; both Edition A and Edition B settle with zero intraday credit.",
+  "members": ["ALDER", "BIRCH", "CEDAR"],
+  "reservesCents": [120, 60, 50],
+  "matrixCents": [
+    [0, 90, 35],
+    [40, 0, 70],
+    [15, 10, 0]
+  ]
+}

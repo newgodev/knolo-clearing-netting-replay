@@ -1,0 +1,177 @@
+{
+  "pins": {
+    "canonicalQuery": "clearing settlement rulebook requirement",
+    "license": "Apache-2.0",
+    "editions": {
+      "edition-a": {
+        "editionId": "bilateral-sequential-2026",
+        "title": "Edition A — Bilateral Pairwise Netting + Sequential Release",
+        "pack": "proof/edition-a.v5",
+        "policy": "proof/edition-a.policy.json",
+        "license": "Apache-2.0",
+        "sha256": "729b7413801ae3d702df3df7c19ad4ffc3009bf300baeb404e49f676fe1c40dc",
+        "stateRoot": "sha256-4c3685837e551b5af1f9967ccb89596016a45bd9b4349c6e8020fd2d96b0657f",
+        "bytes": 6817,
+        "chunks": 3
+      },
+      "edition-b": {
+        "editionId": "multilateral-ring-2026",
+        "title": "Edition B — Simultaneous Multilateral Ring Netting",
+        "pack": "proof/edition-b.v5",
+        "policy": "proof/edition-b.policy.json",
+        "license": "Apache-2.0",
+        "sha256": "57771a07883990d07b245938f4f6eba89d94e3de94426757b1450007219c9805",
+        "stateRoot": "sha256-4e8186477a0d84c308c784d628438e19dd07a5147e34d5f9c2af8f156e43c804",
+        "bytes": 6625,
+        "chunks": 3
+      },
+      "edition-incomplete": {
+        "editionId": "multilateral-incomplete-2026",
+        "title": "Edition Incomplete — Draft Omitting Reserve Floor Rule",
+        "pack": "proof/edition-incomplete.v5",
+        "policy": "proof/edition-incomplete.policy.json",
+        "license": "Apache-2.0",
+        "sha256": "951c2fb7b994fe83b719cad6ea2816b16be091398f7523d523249754ff6d73d3",
+        "stateRoot": "sha256-2d84f9f5a3b699515d5c388cd7eced1dc4fbfc0b4bf1b96eb66a912ae8e9387b",
+        "bytes": 4164,
+        "chunks": 2
+      }
+    }
+  },
+  "receipts": {
+    "edition-a": {
+      "editionKey": "edition-a",
+      "bundleFile": "proof/edition-a.receipt.json",
+      "packFile": "proof/edition-a.v5",
+      "query": "clearing settlement rulebook requirement",
+      "limit": 5,
+      "retrievedRuleIds": [
+        "conservation-verdicts",
+        "reserve-floor",
+        "settlement-mode"
+      ],
+      "missingRuleIds": [],
+      "verify": {
+        "ok": true,
+        "version": "knolo-receipt-bundle-v1",
+        "type": "openclaw-knolo-query-v1",
+        "receiptId": "qr_119542af39f048a1b6488794",
+        "byteSha256": "729b7413801ae3d702df3df7c19ad4ffc3009bf300baeb404e49f676fe1c40dc",
+        "stateRoot": "sha256-4c3685837e551b5af1f9967ccb89596016a45bd9b4349c6e8020fd2d96b0657f",
+        "principal": "box:reader",
+        "redactedCaller": true,
+        "integrity": "record-and-replay",
+        "decision": "allow"
+      },
+      "cite": {
+        "version": "knolo-verified-answer-v1",
+        "bundleSha256": "sha256-e0a73af7960f4b341ffc4cd4b640c6b778f5ca8ad313f8003ebde9a66bd6d19e",
+        "pack": {
+          "byteSha256": "729b7413801ae3d702df3df7c19ad4ffc3009bf300baeb404e49f676fe1c40dc",
+          "stateRoot": "sha256-4c3685837e551b5af1f9967ccb89596016a45bd9b4349c6e8020fd2d96b0657f"
+        }
+      }
+    },
+    "edition-b": {
+      "editionKey": "edition-b",
+      "bundleFile": "proof/edition-b.receipt.json",
+      "packFile": "proof/edition-b.v5",
+      "query": "clearing settlement rulebook requirement",
+      "limit": 5,
+      "retrievedRuleIds": [
+        "conservation-verdicts",
+        "reserve-floor",
+        "settlement-mode"
+      ],
+      "missingRuleIds": [],
+      "verify": {
+        "ok": true,
+        "version": "knolo-receipt-bundle-v1",
+        "type": "openclaw-knolo-query-v1",
+        "receiptId": "qr_7384c8b19a814143825a1c6b",
+        "byteSha256": "57771a07883990d07b245938f4f6eba89d94e3de94426757b1450007219c9805",
+        "stateRoot": "sha256-4e8186477a0d84c308c784d628438e19dd07a5147e34d5f9c2af8f156e43c804",
+        "principal": "box:reader",
+        "redactedCaller": true,
+        "integrity": "record-and-replay",
+        "decision": "allow"
+      },
+      "cite": {
+        "version": "knolo-verified-answer-v1",
+        "bundleSha256": "sha256-eeea469717540c8a5e327eef0e1484ed371d82ab6c0a5b9d7a609eef3f0dfe93",
+        "pack": {
+          "byteSha256": "57771a07883990d07b245938f4f6eba89d94e3de94426757b1450007219c9805",
+          "stateRoot": "sha256-4e8186477a0d84c308c784d628438e19dd07a5147e34d5f9c2af8f156e43c804"
+        }
+      }
+    },
+    "edition-b-truncated": {
+      "editionKey": "edition-b",
+      "bundleFile": "proof/edition-b-truncated.receipt.json",
+      "packFile": "proof/edition-b.v5",
+      "query": "clearing settlement rulebook requirement",
+      "limit": 2,
+      "retrievedRuleIds": [
+        "conservation-verdicts",
+        "settlement-mode"
+      ],
+      "missingRuleIds": [
+        "reserve-floor"
+      ],
+      "verify": {
+        "ok": true,
+        "version": "knolo-receipt-bundle-v1",
+        "type": "openclaw-knolo-query-v1",
+        "receiptId": "qr_6cdd565b77f244d3954753cd",
+        "byteSha256": "57771a07883990d07b245938f4f6eba89d94e3de94426757b1450007219c9805",
+        "stateRoot": "sha256-4e8186477a0d84c308c784d628438e19dd07a5147e34d5f9c2af8f156e43c804",
+        "principal": "box:reader",
+        "redactedCaller": true,
+        "integrity": "record-and-replay",
+        "decision": "allow"
+      },
+      "cite": {
+        "version": "knolo-verified-answer-v1",
+        "bundleSha256": "sha256-1eb8b800efbfc0dec2127bd4ebc4b86715896ebdf26ac31e1ab9bef2849f8066",
+        "pack": {
+          "byteSha256": "57771a07883990d07b245938f4f6eba89d94e3de94426757b1450007219c9805",
+          "stateRoot": "sha256-4e8186477a0d84c308c784d628438e19dd07a5147e34d5f9c2af8f156e43c804"
+        }
+      }
+    },
+    "edition-incomplete": {
+      "editionKey": "edition-incomplete",
+      "bundleFile": "proof/edition-incomplete.receipt.json",
+      "packFile": "proof/edition-incomplete.v5",
+      "query": "clearing settlement rulebook requirement",
+      "limit": 5,
+      "retrievedRuleIds": [
+        "conservation-verdicts",
+        "settlement-mode"
+      ],
+      "missingRuleIds": [
+        "reserve-floor"
+      ],
+      "verify": {
+        "ok": true,
+        "version": "knolo-receipt-bundle-v1",
+        "type": "openclaw-knolo-query-v1",
+        "receiptId": "qr_58eb116a81244c42a9643bc9",
+        "byteSha256": "951c2fb7b994fe83b719cad6ea2816b16be091398f7523d523249754ff6d73d3",
+        "stateRoot": "sha256-2d84f9f5a3b699515d5c388cd7eced1dc4fbfc0b4bf1b96eb66a912ae8e9387b",
+        "principal": "box:reader",
+        "redactedCaller": true,
+        "integrity": "record-and-replay",
+        "decision": "allow"
+      },
+      "cite": {
+        "version": "knolo-verified-answer-v1",
+        "bundleSha256": "sha256-d2a508a3b1f0d137ad7ddead24d5ee35a7da8933877f09cade158d94f54fefce",
+        "pack": {
+          "byteSha256": "951c2fb7b994fe83b719cad6ea2816b16be091398f7523d523249754ff6d73d3",
+          "stateRoot": "sha256-2d84f9f5a3b699515d5c388cd7eced1dc4fbfc0b4bf1b96eb66a912ae8e9387b"
+        }
+      }
+    }
+  }
+}
