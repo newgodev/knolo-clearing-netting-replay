@@ -142,6 +142,10 @@ export class StdioMcpClient {
       }
     });
 
+    this.child.stdin.on('error', () => {
+      // Ignore EPIPE if child terminated before write flushed; exit handler rejects pending calls
+    });
+
     this.child.stderr.setEncoding('utf8');
     this.child.stderr.on('data', (chunk) => {
       this.stderr += chunk;
@@ -165,6 +169,9 @@ export class StdioMcpClient {
   }
 
   request(method, params = {}, timeoutMs = 20_000) {
+    if (this.child.exitCode !== null) {
+      return Promise.reject(new Error(`knolo-mcp already exited (code ${this.child.exitCode}): ${this.stderr}`));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

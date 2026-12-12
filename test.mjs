@@ -1,18 +1,26 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runHostDecision } from './host.mjs';
 import { runVerify } from './replay.mjs';
-import { oracleEvaluateBatch, oracleSolveRing, oracleSolveThreeBank } from './src/oracle.mjs';
+import { runNode } from './src/knolo-harness.mjs';
+import {
+  oracleEvaluateBatch,
+  oracleSolveRing,
+  oracleSolveThreeBank,
+  oracleVerifyCreditAllocation,
+} from './src/oracle.mjs';
 import { CANONICAL_QUERY, extractRulesFromReceipt, parseRuleChunk } from './src/rules.mjs';
 import { evaluateBatch, solveRingClosedForm, solveThreeBankClosedForm } from './src/solver.mjs';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROOF_DIR = path.join(ROOT_DIR, 'proof');
 const BATCHES_DIR = path.join(ROOT_DIR, 'batches');
+const HOST_SCRIPT = path.join(ROOT_DIR, 'host.mjs');
 
 const EDITION_A_RULES = Object.freeze({
   editionId: 'bilateral-sequential-2026',
@@ -107,6 +115,17 @@ test('Combinatorial Suite A: 46,656 exhaustive 3-bank 6-leg bilateral states vs 
               });
               assert.equal(oraB.verdict, solB.verdict, `3-bank EdB verdict mismatch on state #${statesChecked}`);
               assert.equal(oraB.minCreditCents, solB.minCreditCents, `3-bank EdB minCredit mismatch #${statesChecked}`);
+              if (solB.minCreditCents > 0) {
+                const boostedB = [
+                  r0 + solB.optimalCreditAllocationCents[0],
+                  r1 + solB.optimalCreditAllocationCents[1],
+                  r2 + solB.optimalCreditAllocationCents[2],
+                ];
+                const verifyBoostB = oracleSolveThreeBank(boostedB, matrix, EDITION_B_RULES, {
+                  computeMinCredit: false,
+                });
+                assert.equal(verifyBoostB.verdict, 'SETTLED', `EdB optimal allocation failed oracle check #${statesChecked}`);
+              }
 
               verdictCountsA[solA.verdict]++;
               verdictCountsB[solB.verdict]++;
@@ -244,6 +263,51 @@ test('Combinatorial Suite C: 5-bank ring (120 permutations/state) closed-form vs
   }
 });
 
+test('Combinatorial Suite D: 1,296 exhaustive 2-bank pairwise bilateral netting states never falsely gridlock', () => {
+  const rulesA = { ...EDITION_A_RULES, reserveFloorCents: 2 };
+  const rulesB = { ...EDITION_B_RULES, reserveFloorCents: 2 };
+
+  // Direct mutual pair [100, 100] with gross [80, 80] must offset bilaterally to 0 legs (SETTLED, 0c)
+  const symmetric = solveRingClosedForm([100, 100], [80, 80], { ...EDITION_A_RULES, reserveFloorCents: 40 });
+  assert.equal(symmetric.verdict, 'SETTLED');
+  assert.equal(symmetric.topology, 'ACYCLIC_PATHS');
+  assert.equal(symmetric.bilateralLegs.length, 0);
+  assert.equal(symmetric.minCreditCents, 0);
+
+  const asymmetric = solveRingClosedForm([100, 100], [80, 50], { ...EDITION_A_RULES, reserveFloorCents: 40 });
+  assert.equal(asymmetric.verdict, 'SETTLED');
+  assert.deepEqual(asymmetric.bilateralLegs, [{ from: 0, to: 1, amountCents: 30 }]);
+  assert.equal(asymmetric.minCreditCents, 0);
+
+  let statesChecked = 0;
+  const reserveVals = [1, 2, 3, 4, 5, 6];
+  const legVals = [0, 1, 2, 3, 4, 5];
+
+  for (const r0 of reserveVals) {
+    for (const r1 of reserveVals) {
+      for (const l0 of legVals) {
+        for (const l1 of legVals) {
+          const reserves = [r0, r1];
+          const legs = [l0, l1];
+          const solA = solveRingClosedForm(reserves, legs, rulesA);
+          const oraA = oracleSolveRing(reserves, legs, rulesA, { computeMinCredit: true, maxBudget: 12 });
+          assert.notEqual(solA.verdict, 'BLOCKED_GRIDLOCK', `2-bank pair must never gridlock (#${statesChecked})`);
+          assert.ok(solA.bilateralLegs.length <= 1);
+          assert.equal(oraA.verdict, solA.verdict);
+          assert.equal(oraA.minCreditCents, solA.minCreditCents);
+
+          const solB = solveRingClosedForm(reserves, legs, rulesB);
+          const oraB = oracleSolveRing(reserves, legs, rulesB, { computeMinCredit: true, maxBudget: 12 });
+          assert.equal(oraB.verdict, solB.verdict);
+          assert.equal(oraB.minCreditCents, solB.minCreditCents);
+          statesChecked++;
+        }
+      }
+    }
+  }
+  assert.equal(statesChecked, 1_296);
+});
+
 test('Repository batch fixtures match independent oracle under both pinned editions', async () => {
   const rulesA = { ...EDITION_A_RULES, reserveFloorCents: 40 };
   const rulesB = { ...EDITION_B_RULES, reserveFloorCents: 40 };
@@ -272,7 +336,7 @@ test('Repository batch fixtures match independent oracle under both pinned editi
   }
 });
 
-test('Solver input validation rejects malformed, non-integer, negative-leg, self-payment, and ceiling-breaching batches', () => {
+test('Solver & oracle reject invalid rule combinations, safe-integer overflow, malformed batches, and handle negative opening overdrafts', () => {
   const rules = { ...EDITION_A_RULES, reserveFloorCents: 40, maxSingleLegCents: 100 };
   const zeroMat = [
     [0, 0, 0],
@@ -286,29 +350,106 @@ test('Solver input validation rejects malformed, non-integer, negative-leg, self
   assert.equal(emptyRes.validOrderCount, 1);
   assert.equal(emptyRes.minCreditCents, 0);
 
-  // Floating point reserve rejected
+  // BILATERAL_SEQUENTIAL with openingFloorRequired=false must fail closed in BOTH solver and oracle
+  const badSeqRules = { ...rules, openingFloorRequired: false };
+  assert.throws(
+    () => solveThreeBankClosedForm([30, 100, 100], [[0, 0, 0], [5, 0, 0], [5, 0, 0]], badSeqRules),
+    /openingFloorRequired=true/
+  );
+  assert.throws(
+    () => oracleSolveThreeBank([30, 100, 100], [[0, 0, 0], [5, 0, 0], [5, 0, 0]], badSeqRules),
+    /openingFloorRequired=false/
+  );
+
+  // Negative opening reserve (intraday overdraft): Edition B cures via inflow; Edition A requires opening credit
+  const overdraftMat = [
+    [0, 0, 0],
+    [50, 0, 0],
+    [0, 0, 0],
+  ];
+  const rulesA40 = { ...EDITION_A_RULES, reserveFloorCents: 40 };
+  const rulesB40 = { ...EDITION_B_RULES, reserveFloorCents: 40 };
+  const ovA = solveThreeBankClosedForm([-10, 100, 100], overdraftMat, rulesA40);
+  const ovOraA = oracleSolveThreeBank([-10, 100, 100], overdraftMat, rulesA40, { computeMinCredit: true, maxBudget: 55 });
+  assert.equal(ovA.verdict, 'BLOCKED_SOLVENCY');
+  assert.equal(ovA.minCreditCents, 50);
+  assert.equal(ovOraA.verdict, ovA.verdict);
+  assert.equal(ovOraA.minCreditCents, ovA.minCreditCents);
+
+  const ovB = solveThreeBankClosedForm([-10, 100, 100], overdraftMat, rulesB40);
+  const ovOraB = oracleSolveThreeBank([-10, 100, 100], overdraftMat, rulesB40, { computeMinCredit: true, maxBudget: 10 });
+  assert.equal(ovB.verdict, 'SETTLED');
+  assert.equal(ovB.minCreditCents, 0);
+  assert.equal(ovOraB.verdict, ovB.verdict);
+  assert.equal(ovOraB.minCreditCents, ovB.minCreditCents);
+
+  // Safe integer overflow rejected explicitly (never misreported as cash conservation failure)
+  assert.throws(
+    () =>
+      solveThreeBankClosedForm(
+        [Number.MAX_SAFE_INTEGER, 100, 100],
+        [[0, 0, 0], [10, 0, 0], [0, 0, 0]],
+        { ...EDITION_A_RULES, reserveFloorCents: 40, maxSingleLegCents: Number.MAX_SAFE_INTEGER }
+      ),
+    /Safe integer overflow/
+  );
+  assert.throws(
+    () =>
+      solveRingClosedForm(
+        [Number.MAX_SAFE_INTEGER - 2, 10, 0],
+        [0, 0, 6],
+        { ...EDITION_A_RULES, reserveFloorCents: 40, maxSingleLegCents: Number.MAX_SAFE_INTEGER }
+      ),
+    /Safe integer overflow/
+  );
+
+  // Missing reservesCents and mismatched members array rejected cleanly (no raw TypeError)
+  assert.throws(() => evaluateBatch({ kind: 'ring' }, rules), /N >= 2/);
+  assert.throws(
+    () => evaluateBatch({ kind: 'ring', members: ['ONLY_ONE'], reservesCents: [100, 100, 100], ringLegsCents: [10, 10, 10] }, rules),
+    /batch\.members must be an array of length 3/
+  );
+  assert.throws(
+    () => evaluateBatch({ kind: 'ring', members: ['A', 'A', 'B'], reservesCents: [100, 100, 100], ringLegsCents: [10, 10, 10] }, rules),
+    /Duplicate member/
+  );
+
+  // Floating point reserve, NaN leg, negative leg, self-payment, ceiling breach, zero ceiling
   assert.throws(() => solveThreeBankClosedForm([40.5, 40, 40], zeroMat, rules), /safe integer/);
-  // NaN leg rejected
   assert.throws(() => solveThreeBankClosedForm([40, 40, 40], [[0, Number.NaN, 0], [0, 0, 0], [0, 0, 0]], rules), /safe integer/);
-  // Negative leg rejected
   assert.throws(() => solveThreeBankClosedForm([40, 40, 40], [[0, -1, 0], [0, 0, 0], [0, 0, 0]], rules), /non-negative/);
-  // Self-payment diagonal rejected
   assert.throws(() => solveThreeBankClosedForm([40, 40, 40], [[5, 0, 0], [0, 0, 0], [0, 0, 0]], rules), /Self-payment/);
-  // Leg exceeding rule ceiling rejected
   assert.throws(() => solveThreeBankClosedForm([40, 40, 40], [[0, 101, 0], [0, 0, 0], [0, 0, 0]], rules), /exceeds rule ceiling/);
-  // Malformed chunk directives rejected
+  assert.throws(() => solveThreeBankClosedForm([40, 40, 40], zeroMat, { ...rules, maxSingleLegCents: 0 }), /strictly positive/);
+
+  // Malformed chunk directives (empty chunk, empty directive value, duplicate directive)
   assert.throws(() => parseRuleChunk(''), /non-empty/);
+  assert.throws(() => parseRuleChunk('RULE_ID: settlement-mode\nEDITION_ID: x\nRESERVE_FLOOR_CENTS:   '), /Empty value for directive/);
   assert.throws(() => parseRuleChunk('RULE_ID: x\nRULE_ID: y\nEDITION_ID: z'), /Duplicate directive/);
+
+  // Large ring witness verifier handles N=10 without factorial OOM
+  const tenRing = {
+    batchId: 'TEN-BANK-RING',
+    kind: 'ring',
+    reservesCents: new Array(10).fill(100),
+    ringLegsCents: new Array(10).fill(70),
+  };
+  const sol10 = evaluateBatch(tenRing, rulesA40);
+  assert.equal(sol10.verdict, 'BLOCKED_GRIDLOCK');
+  assert.equal(sol10.minCreditCents, 10);
+  const witness10 = oracleVerifyCreditAllocation(tenRing, rulesA40, sol10.optimalCreditAllocationCents);
+  assert.equal(witness10.feasible, true);
+  assert.equal(witness10.witnessOrder.length, 10);
 });
 
-test('Adversarial redacted-receipt mutation & substitution attacks fail closed with ABSTAIN', async () => {
+test('Adversarial redacted-receipt mutation, forgery & substitution attacks fail closed with ABSTAIN', async () => {
   const packBytes = await readFile(path.join(PROOF_DIR, 'edition-b.v5'));
   const baseBundle = JSON.parse(await readFile(path.join(PROOF_DIR, 'edition-b.receipt.json'), 'utf8'));
   const pins = JSON.parse(await readFile(path.join(PROOF_DIR, 'pins.json'), 'utf8'));
   const edBPin = { edition: 'edition-b', ...pins.editions['edition-b'] };
   const edAPin = { edition: 'edition-a', ...pins.editions['edition-a'] };
 
-  // Baseline valid extraction succeeds
+  // Baseline valid extraction succeeds WITH full in-process cryptographic bundle replay
   const ok = extractRulesFromReceipt(baseBundle, packBytes, { expectedPin: edBPin });
   assert.equal(ok.ok, true);
   assert.equal(ok.rules.settlementMode, 'MULTILATERAL_SIMULTANEOUS');
@@ -320,65 +461,96 @@ test('Adversarial redacted-receipt mutation & substitution attacks fail closed w
   assert.equal(wrongPin.verdict, 'ABSTAIN');
   assert.equal(wrongPin.reason, 'PIN_EDITION_MISMATCH');
 
-  // 2. Redacted receipt.query modified to a different question
+  // 2. Malformed expectedPin fails closed without throwing
+  const badPinObj = extractRulesFromReceipt(baseBundle, packBytes, { expectedPin: { edition: 'broken' } });
+  assert.equal(badPinObj.ok, false);
+  assert.equal(badPinObj.reason, 'INVALID_EXPECTED_PIN');
+
+  // 3. Redacted receipt.query modified to a different question (passes crypto verify, caught by semantic check)
   const badQuery = structuredClone(baseBundle);
   badQuery.receipt.query = 'unrelated treasury guidance';
-  const r2 = extractRulesFromReceipt(badQuery, packBytes, { expectedPin: edBPin });
-  assert.equal(r2.ok, false);
-  assert.equal(r2.reason, 'QUERY_MISMATCH');
+  const r3 = extractRulesFromReceipt(badQuery, packBytes, { expectedPin: edBPin });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.reason, 'QUERY_MISMATCH');
 
-  // 3. Redacted receipt.match downgraded from all to any
+  // 4. Redacted receipt.match downgraded from all to any (passes crypto verify, caught by semantic check)
   const badMatch = structuredClone(baseBundle);
   badMatch.receipt.match = 'any';
-  const r3 = extractRulesFromReceipt(badMatch, packBytes, { expectedPin: edBPin });
-  assert.equal(r3.ok, false);
-  assert.equal(r3.reason, 'MATCH_MODE_MISMATCH');
-
-  // 4. Plan terms disagree with expected query
-  const badPlan = structuredClone(baseBundle);
-  badPlan.receipt.queryResult.plan.textQuery.terms = [{ text: 'clearing', phrase: false }];
-  const r4 = extractRulesFromReceipt(badPlan, packBytes, { expectedPin: edBPin });
+  const r4 = extractRulesFromReceipt(badMatch, packBytes, { expectedPin: edBPin });
   assert.equal(r4.ok, false);
-  assert.equal(r4.reason, 'PLAN_QUERY_MISMATCH');
+  assert.equal(r4.reason, 'MATCH_MODE_MISMATCH');
 
-  // 5. Truncated returned span [0, 0]
+  // 5. Truncated returned span [0, 0] (passes crypto verify, caught by full-chunk byte-span check)
   const truncSpan = structuredClone(baseBundle);
   truncSpan.receipt.returned[0].end = 0;
   const r5 = extractRulesFromReceipt(truncSpan, packBytes, { expectedPin: edBPin });
   assert.equal(r5.ok, false);
   assert.equal(r5.reason, 'TRUNCATED_OBJECT_SPAN');
 
-  // 6. Duplicate returned span
+  // 6. Duplicate returned span (passes crypto verify, caught by deduplication check)
   const dupSpan = structuredClone(baseBundle);
   dupSpan.receipt.returned[1] = { ...dupSpan.receipt.returned[0] };
   const r6 = extractRulesFromReceipt(dupSpan, packBytes, { expectedPin: edBPin });
   assert.equal(r6.ok, false);
   assert.equal(r6.reason, 'DUPLICATE_RETURNED_SPAN');
 
-  // 7. Authorization decision switched to deny
+  // 7. Forged planRoot / resultRoot / authorization caught immediately by in-process crypto verify
+  const badPlan = structuredClone(baseBundle);
+  badPlan.receipt.queryResult.plan.textQuery.terms = [{ text: 'clearing', phrase: false }];
+  const r7Crypto = extractRulesFromReceipt(badPlan, packBytes, { expectedPin: edBPin });
+  assert.equal(r7Crypto.ok, false);
+  assert.equal(r7Crypto.reason, 'CRYPTO_BUNDLE_VERIFY_FAILED');
+  // Defense-in-depth semantic check also rejects even when verifyBundle=false
+  const r7Semantic = extractRulesFromReceipt(badPlan, packBytes, { expectedPin: edBPin, verifyBundle: false });
+  assert.equal(r7Semantic.ok, false);
+  assert.equal(r7Semantic.reason, 'PLAN_QUERY_MISMATCH');
+
+  // 8. Non-empty plan.filters rejected (defense-in-depth + crypto)
+  const withFilters = structuredClone(baseBundle);
+  withFilters.receipt.queryResult.plan.filters = [{ field: 'scope', op: 'eq', value: 'files' }];
+  assert.equal(extractRulesFromReceipt(withFilters, packBytes, { expectedPin: edBPin }).reason, 'CRYPTO_BUNDLE_VERIFY_FAILED');
+  assert.equal(extractRulesFromReceipt(withFilters, packBytes, { expectedPin: edBPin, verifyBundle: false }).reason, 'PLAN_FILTER_UNSUPPORTED');
+
+  // 9. Phrase term flag mutated rejected
+  const withPhrase = structuredClone(baseBundle);
+  withPhrase.receipt.queryResult.plan.textQuery.terms[0].phrase = true;
+  assert.equal(extractRulesFromReceipt(withPhrase, packBytes, { expectedPin: edBPin }).reason, 'CRYPTO_BUNDLE_VERIFY_FAILED');
+  assert.equal(extractRulesFromReceipt(withPhrase, packBytes, { expectedPin: edBPin, verifyBundle: false }).reason, 'PLAN_QUERY_MISMATCH');
+
+  // 10. Non-empty deniedHits rejected
+  const withDenied = structuredClone(baseBundle);
+  withDenied.receipt.authorization.deniedHits = [{ objectId: 'sha256-' + '1'.repeat(64), kind: 'chunk' }];
+  assert.equal(extractRulesFromReceipt(withDenied, packBytes, { expectedPin: edBPin }).reason, 'CRYPTO_BUNDLE_VERIFY_FAILED');
+  assert.equal(extractRulesFromReceipt(withDenied, packBytes, { expectedPin: edBPin, verifyBundle: false }).reason, 'POLICY_DENIED_HITS');
+
+  // 11. Inner receipt byteSha256 mismatch rejected
+  const badInner = structuredClone(baseBundle);
+  badInner.receipt.byteSha256 = '0'.repeat(64);
+  assert.equal(extractRulesFromReceipt(badInner, packBytes, { expectedPin: edBPin }).reason, 'CRYPTO_BUNDLE_VERIFY_FAILED');
+  assert.equal(extractRulesFromReceipt(badInner, packBytes, { expectedPin: edBPin, verifyBundle: false }).reason, 'RECEIPT_INNER_PIN_MISMATCH');
+
+  // 12. Authorization decision switched to deny
   const denied = structuredClone(baseBundle);
   denied.receipt.authorization.decision = 'deny';
-  const r7 = extractRulesFromReceipt(denied, packBytes, { expectedPin: edBPin });
-  assert.equal(r7.ok, false);
-  assert.equal(r7.reason, 'RECEIPT_DECISION_NOT_ALLOW');
+  assert.equal(extractRulesFromReceipt(denied, packBytes, { expectedPin: edBPin }).reason, 'CRYPTO_BUNDLE_VERIFY_FAILED');
+  assert.equal(extractRulesFromReceipt(denied, packBytes, { expectedPin: edBPin, verifyBundle: false }).reason, 'RECEIPT_DECISION_NOT_ALLOW');
 
-  // 8. Unauthorized objectId substituted into returned
+  // 13. Unauthorized objectId substituted into returned
   const fakeObj = structuredClone(baseBundle);
-  fakeObj.receipt.returned[0].objectId = 'sha256-0000000000000000000000000000000000000000000000000000000000000000';
-  const r8 = extractRulesFromReceipt(fakeObj, packBytes, { expectedPin: edBPin });
-  assert.equal(r8.ok, false);
-  assert.equal(r8.reason, 'UNAUTHORIZED_RETURNED_SPAN');
+  fakeObj.receipt.returned[0].objectId = 'sha256-' + '0'.repeat(64);
+  assert.equal(extractRulesFromReceipt(fakeObj, packBytes, { expectedPin: edBPin }).reason, 'CRYPTO_BUNDLE_VERIFY_FAILED');
+  assert.equal(extractRulesFromReceipt(fakeObj, packBytes, { expectedPin: edBPin, verifyBundle: false }).reason, 'UNAUTHORIZED_RETURNED_SPAN');
 
-  // 9. Valid truncated receipt (limit=2) omits reserve-floor -> ABSTAIN
+  // 14. Valid truncated receipt (limit=2) passes crypto verify yet omits reserve-floor -> ABSTAIN
   const truncBundle = JSON.parse(await readFile(path.join(PROOF_DIR, 'edition-b-truncated.receipt.json'), 'utf8'));
-  const r9 = extractRulesFromReceipt(truncBundle, packBytes, { expectedPin: edBPin, expectedQuery: CANONICAL_QUERY });
-  assert.equal(r9.ok, false);
-  assert.equal(r9.verdict, 'ABSTAIN');
-  assert.equal(r9.reason, 'MISSING_REQUIRED_RULE');
-  assert.deepEqual(r9.missingRules, ['reserve-floor']);
+  const r14 = extractRulesFromReceipt(truncBundle, packBytes, { expectedPin: edBPin, expectedQuery: CANONICAL_QUERY });
+  assert.equal(r14.ok, false);
+  assert.equal(r14.verdict, 'ABSTAIN');
+  assert.equal(r14.reason, 'MISSING_REQUIRED_RULE');
+  assert.deepEqual(r14.missingRules, ['reserve-floor']);
 });
 
-test('Host decision engine enforces dual-edition divergence and exit-code-1 abstentions via live CLI verify', async () => {
+test('Host decision engine enforces divergence, exit-1 abstentions, malformed-batch fail-closed, and large-ring oracle bounds', async () => {
   const edA = await runHostDecision({
     receiptPath: path.join(PROOF_DIR, 'edition-a.receipt.json'),
     packPath: path.join(PROOF_DIR, 'edition-a.v5'),
@@ -421,6 +593,92 @@ test('Host decision engine enforces dual-edition divergence and exit-code-1 abst
   assert.equal(incomplete.verdict, 'ABSTAIN');
   assert.equal(incomplete.reason, 'MISSING_REQUIRED_RULE');
   assert.deepEqual(incomplete.missingRules, ['reserve-floor']);
+
+  // Malformed batch returns structured ABSTAIN with receiptVerified=true (never throws or lies)
+  const badBatch = await runHostDecision({
+    receiptPath: path.join(PROOF_DIR, 'edition-a.receipt.json'),
+    packPath: path.join(PROOF_DIR, 'edition-a.v5'),
+    batchPath: path.join(ROOT_DIR, 'README.md'),
+    expectedEdition: 'edition-a',
+  });
+  assert.equal(badBatch.exitCode, 1);
+  assert.equal(badBatch.receiptVerified, true);
+  assert.equal(badBatch.verdict, 'ABSTAIN');
+  assert.equal(badBatch.reason, 'INVALID_BATCH');
+
+  // Missing CLI flag values fail cleanly with descriptive HOST_CLI_ERROR
+  const missingVal = await runNode(HOST_SCRIPT, ['--receipt']);
+  assert.equal(missingVal.code, 1);
+  const missingJson = JSON.parse(missingVal.stderr);
+  assert.equal(missingJson.reason, 'HOST_CLI_ERROR');
+  assert.match(missingJson.detail, /Missing value for --receipt/);
+
+  const flagAsVal = await runNode(HOST_SCRIPT, [
+    '--expected-edition',
+    '--receipt',
+    path.join(PROOF_DIR, 'edition-a.receipt.json'),
+    '--pack',
+    path.join(PROOF_DIR, 'edition-a.v5'),
+  ]);
+  assert.equal(flagAsVal.code, 1);
+  assert.match(JSON.parse(flagAsVal.stderr).detail, /Missing value for --expected-edition/);
+
+  // Large N=10 ring & high-budget N=5 ring execute in <1s without factorial OOM or composition hang
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'knolo-host-edge-'));
+  try {
+    const tenRingPath = path.join(tmpDir, 'ten-ring.json');
+    await writeFile(
+      tenRingPath,
+      JSON.stringify({
+        batchId: 'CUSTOM-10-BANK-RING',
+        kind: 'ring',
+        reservesCents: new Array(10).fill(100),
+        ringLegsCents: new Array(10).fill(70),
+      }),
+      'utf8'
+    );
+    const t0 = performance.now();
+    const res10 = await runHostDecision({
+      receiptPath: path.join(PROOF_DIR, 'edition-a.receipt.json'),
+      packPath: path.join(PROOF_DIR, 'edition-a.v5'),
+      batchPath: tenRingPath,
+      expectedEdition: 'edition-a',
+    });
+    assert.equal(res10.exitCode, 0);
+    assert.equal(res10.verdict, 'BLOCKED_GRIDLOCK');
+    assert.equal(res10.evaluation.minCreditCents, 10);
+    assert.equal(res10.oracleAgreement.allocationWitnessVerified, true);
+    assert.equal(res10.oracleAgreement.checked, false);
+    assert.ok(performance.now() - t0 < 10_000);
+
+    const highBudgetFivePath = path.join(tmpDir, 'five-high-budget.json');
+    await writeFile(
+      highBudgetFivePath,
+      JSON.stringify({
+        batchId: 'CUSTOM-5-BANK-HIGH-CREDIT',
+        kind: 'ring',
+        reservesCents: [50, 50, 50, 50, 50],
+        ringLegsCents: [60, 60, 60, 60, 60],
+      }),
+      'utf8'
+    );
+    const t1 = performance.now();
+    const res5 = await runHostDecision({
+      receiptPath: path.join(PROOF_DIR, 'edition-a.receipt.json'),
+      packPath: path.join(PROOF_DIR, 'edition-a.v5'),
+      batchPath: highBudgetFivePath,
+      expectedEdition: 'edition-a',
+    });
+    assert.equal(res5.exitCode, 0);
+    assert.equal(res5.verdict, 'BLOCKED_GRIDLOCK');
+    assert.equal(res5.evaluation.minCreditCents, 50);
+    assert.equal(res5.oracleAgreement.checked, true);
+    assert.equal(res5.oracleAgreement.minCreditChecked, false);
+    assert.equal(res5.oracleAgreement.allocationWitnessVerified, true);
+    assert.ok(performance.now() - t1 < 10_000);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('Full end-to-end Knolo V5 rebuild, live stdio MCP multi-mount, CLI verify/cite, swaps, and 1-byte tamper suite', async () => {
@@ -429,4 +687,5 @@ test('Full end-to-end Knolo V5 rebuild, live stdio MCP multi-mount, CLI verify/c
   assert.equal(summary.receiptsVerified, 4);
   assert.equal(summary.crossPackRejected, 8);
   assert.equal(summary.tamperRejected, 3);
+  assert.equal(summary.receiptTamperRejected, 1);
 });

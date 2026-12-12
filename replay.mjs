@@ -471,11 +471,28 @@ export async function runVerify() {
     }
     assert.equal(tamperRejected, 3);
 
+    // 7. 1-character receipt bundle tamper rejection (mutated resultRoot fails CLI + host)
+    const tamperedReceiptPath = path.join(workDir, 'tampered-edition-a.receipt.json');
+    const tamperedReceiptObj = JSON.parse(await readFile(edAReceipt, 'utf8'));
+    const origRoot = tamperedReceiptObj.receipt.queryResult.resultRoot;
+    const flippedChar = origRoot.endsWith('0') ? '1' : '0';
+    tamperedReceiptObj.receipt.queryResult.resultRoot = origRoot.slice(0, -1) + flippedChar;
+    await writeFile(tamperedReceiptPath, `${JSON.stringify(tamperedReceiptObj, null, 2)}\n`, 'utf8');
+
+    const badReceiptCli = await cliReceiptVerify(tamperedReceiptPath, edAPack);
+    assert.equal(badReceiptCli.ok, false, '1-char resultRoot tamper in receipt bundle must fail CLI verify');
+    const badReceiptHost = await runHostCli(['--expected-edition', 'edition-a', '--receipt', tamperedReceiptPath, '--pack', edAPack, '--batch', FLAGSHIP_BATCH]);
+    assert.equal(badReceiptHost.code, 1, 'Tampered receipt bundle must cause host exit 1');
+    assert.equal(badReceiptHost.json.receiptVerified, false);
+    assert.equal(badReceiptHost.json.verdict, 'ABSTAIN');
+    assert.equal(badReceiptHost.json.reason, 'RECEIPT_VERIFY_FAILED');
+
     return {
       editionsVerified: 3,
       receiptsVerified: 4,
       crossPackRejected,
       tamperRejected,
+      receiptTamperRejected: 1,
       pins: committedPins.editions,
     };
   } finally {
@@ -490,7 +507,7 @@ if (isMain) {
     await runBuild();
   } else {
     const summary = await runVerify();
-    console.log('Verified all 3 byte-identical V5 packs, live MCP multi-mount, 4 CLI receipts, dual-edition divergence, abstentions, 8 cross-pack swaps, and 3 one-byte tampers:');
+    console.log('Verified all 3 byte-identical V5 packs, live MCP multi-mount, 4 CLI receipts, dual-edition divergence, abstentions, 8 cross-pack swaps, 3 one-byte .v5 tampers, and 1 receipt-bundle tamper:');
     console.log(JSON.stringify(summary, null, 2));
   }
 }

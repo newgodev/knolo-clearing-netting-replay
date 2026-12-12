@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mountKnowledgeImageV5 } from '@knolo/core';
+import { mountKnowledgeImageV5, verifyKnoloReceiptBundleV1 } from '@knolo/core';
 
 export const CANONICAL_QUERY = 'clearing settlement rulebook requirement';
 
@@ -8,6 +8,8 @@ export const REQUIRED_RULE_IDS = Object.freeze([
   'reserve-floor',
   'conservation-verdicts',
 ]);
+
+const REQUIRED_RULE_ID_SET = new Set(REQUIRED_RULE_IDS);
 
 export const EDITION_KEYS = Object.freeze([
   'edition-a',
@@ -33,7 +35,7 @@ export function sha256Hex(buffer) {
 
 /**
  * Parse normative key-value directives directly from a retrieved Knolo V5 chunk.
- * Never falls back to hardcoded defaults; missing or malformed directives fail closed.
+ * Never falls back to hardcoded defaults; missing, empty, or malformed directives fail closed.
  */
 export function parseRuleChunk(chunkText) {
   if (typeof chunkText !== 'string' || chunkText.length === 0) {
@@ -42,6 +44,10 @@ export function parseRuleChunk(chunkText) {
   const fields = new Map();
   const lines = chunkText.split(/\r?\n/);
   for (const rawLine of lines) {
+    const emptyMatch = /^([A-Z][A-Z0-9_]+):\s*$/.exec(rawLine);
+    if (emptyMatch) {
+      throw new Error(`Empty value for directive "${emptyMatch[1]}" inside rule chunk`);
+    }
     const match = /^([A-Z][A-Z0-9_]+):\s*(.+?)\s*$/.exec(rawLine);
     if (!match) continue;
     const [, key, value] = match;
@@ -84,22 +90,52 @@ function queryTerms(query) {
 
 /**
  * Inspect a portable knolo-receipt-bundle-v1 JSON object against local V5 pack bytes,
+ * optionally run in-process cryptographic bundle replay (`verifyKnoloReceiptBundleV1`),
  * enforce optional expected pin binding, validate strict plan/authorization/span bindings,
  * and extract normative clearing rules EXCLUSIVELY from the receipt's returned objects.
  *
  * Returns `{ ok: true, rules, editionId, retrievedRuleIds, pin }` when complete and valid,
- * or `{ ok: false, verdict: 'ABSTAIN', reason, ... }` on pin mismatch or omitted rules.
+ * or `{ ok: false, verdict: 'ABSTAIN', reason, ... }` on any integrity, pin, or coverage failure.
  */
 export function extractRulesFromReceipt(bundleObj, packBytes, options = {}) {
-  const { expectedPin = null, expectedQuery = CANONICAL_QUERY } = options;
+  const {
+    expectedPin = null,
+    expectedQuery = CANONICAL_QUERY,
+    verifyBundle = true,
+  } = options;
 
-  if (!bundleObj || typeof bundleObj !== 'object') {
+  if (!bundleObj || typeof bundleObj !== 'object' || Array.isArray(bundleObj)) {
     return {
       ok: false,
       verdict: 'ABSTAIN',
       reason: 'INVALID_RECEIPT_BUNDLE',
       detail: 'Receipt bundle must be a JSON object',
     };
+  }
+  if (!(packBytes instanceof Uint8Array)) {
+    return {
+      ok: false,
+      verdict: 'ABSTAIN',
+      reason: 'INVALID_PACK_BYTES',
+      detail: 'Pack bytes must be a Buffer or Uint8Array',
+    };
+  }
+  if (expectedPin !== null) {
+    if (
+      !expectedPin ||
+      typeof expectedPin !== 'object' ||
+      typeof expectedPin.sha256 !== 'string' ||
+      expectedPin.sha256.length === 0 ||
+      typeof expectedPin.stateRoot !== 'string' ||
+      expectedPin.stateRoot.length === 0
+    ) {
+      return {
+        ok: false,
+        verdict: 'ABSTAIN',
+        reason: 'INVALID_EXPECTED_PIN',
+        detail: 'expectedPin must provide non-empty string sha256 and stateRoot',
+      };
+    }
   }
   if (bundleObj.version !== 'knolo-receipt-bundle-v1' || bundleObj.type !== 'openclaw-knolo-query-v1') {
     return {
@@ -126,6 +162,29 @@ export function extractRulesFromReceipt(bundleObj, packBytes, options = {}) {
   const stateRoot = mounted.stateRoot;
   const packPin = { sha256: byteSha256, stateRoot };
 
+  if (verifyBundle) {
+    try {
+      const report = verifyKnoloReceiptBundleV1(bundleObj, packBytes);
+      if (!report?.ok || report.integrity !== 'record-and-replay') {
+        return {
+          ok: false,
+          verdict: 'ABSTAIN',
+          reason: 'CRYPTO_BUNDLE_VERIFY_FAILED',
+          detail: `Cryptographic bundle replay did not return ok/record-and-replay`,
+          pin: packPin,
+        };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        verdict: 'ABSTAIN',
+        reason: 'CRYPTO_BUNDLE_VERIFY_FAILED',
+        detail: error instanceof Error ? error.message : String(error),
+        pin: packPin,
+      };
+    }
+  }
+
   if (bundleObj.pack?.byteSha256 !== byteSha256 || bundleObj.pack?.stateRoot !== stateRoot) {
     return {
       ok: false,
@@ -150,12 +209,27 @@ export function extractRulesFromReceipt(bundleObj, packBytes, options = {}) {
   }
 
   const receipt = bundleObj.receipt;
-  if (!receipt || typeof receipt !== 'object') {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
     return {
       ok: false,
       verdict: 'ABSTAIN',
       reason: 'MISSING_RECEIPT_RECORD',
       detail: 'Bundle does not contain a receipt payload',
+      pin: packPin,
+    };
+  }
+
+  if (
+    receipt.byteSha256 !== byteSha256 ||
+    receipt.stateRoot !== stateRoot ||
+    receipt.queryResult?.stateRoot !== stateRoot ||
+    receipt.authorization?.stateRoot !== stateRoot
+  ) {
+    return {
+      ok: false,
+      verdict: 'ABSTAIN',
+      reason: 'RECEIPT_INNER_PIN_MISMATCH',
+      detail: 'Inner receipt, queryResult, or authorization pins disagree with mounted .v5 image',
       pin: packPin,
     };
   }
@@ -166,6 +240,17 @@ export function extractRulesFromReceipt(bundleObj, packBytes, options = {}) {
       verdict: 'ABSTAIN',
       reason: 'RECEIPT_DECISION_NOT_ALLOW',
       detail: `Expected authorization decision "allow", got "${receipt.authorization?.decision}"`,
+      pin: packPin,
+    };
+  }
+
+  const deniedHits = receipt.authorization?.deniedHits;
+  if (!Array.isArray(deniedHits) || deniedHits.length > 0) {
+    return {
+      ok: false,
+      verdict: 'ABSTAIN',
+      reason: 'POLICY_DENIED_HITS',
+      detail: `Authorization policy denied ${Array.isArray(deniedHits) ? deniedHits.length : 'unknown'} matching hit(s)`,
       pin: packPin,
     };
   }
@@ -190,14 +275,33 @@ export function extractRulesFromReceipt(bundleObj, packBytes, options = {}) {
     };
   }
 
-  // Bind redacted query text and match mode against the signed V5 query plan terms
+  // Bind redacted query text, match mode, and unfiltered chunk plan against signed V5 query plan
+  const plan = receipt.queryResult?.plan;
+  if (
+    !plan ||
+    plan.source !== 'knowledge-image-v5' ||
+    plan.kind !== 'chunk' ||
+    !Array.isArray(plan.filters) ||
+    plan.filters.length !== 0 ||
+    plan.search !== null
+  ) {
+    return {
+      ok: false,
+      verdict: 'ABSTAIN',
+      reason: 'PLAN_FILTER_UNSUPPORTED',
+      detail: 'V5 query plan must be an unfiltered knowledge-image-v5 chunk textQuery',
+      pin: packPin,
+    };
+  }
+
   const expectedTerms = queryTerms(expectedQuery);
-  const planTextQuery = receipt.queryResult?.plan?.textQuery;
-  const planTerms = Array.isArray(planTextQuery?.terms)
-    ? planTextQuery.terms.map((t) => String(t.text ?? '').toLowerCase())
-    : [];
+  const planTextQuery = plan.textQuery;
+  const rawPlanTerms = Array.isArray(planTextQuery?.terms) ? planTextQuery.terms : [];
+  const planTerms = rawPlanTerms.map((t) => String(t?.text ?? '').toLowerCase());
+  const allNonPhrase = rawPlanTerms.every((t) => t?.phrase === false);
   if (
     planTextQuery?.mode !== 'all' ||
+    !allNonPhrase ||
     planTerms.length !== expectedTerms.length ||
     !expectedTerms.every((term, idx) => planTerms[idx] === term)
   ) {
@@ -221,7 +325,16 @@ export function extractRulesFromReceipt(bundleObj, packBytes, options = {}) {
     };
   }
 
-  const allowedIds = new Set(allowedHits.map((h) => h.objectId));
+  const allowedIds = new Set(allowedHits.map((h) => h?.objectId));
+  if (allowedIds.size !== allowedHits.length) {
+    return {
+      ok: false,
+      verdict: 'ABSTAIN',
+      reason: 'DUPLICATE_ALLOWED_HIT',
+      detail: 'authorization.allowedHits contains duplicate objectIds',
+      pin: packPin,
+    };
+  }
   if (receipt.returned.length !== allowedIds.size) {
     return {
       ok: false,
@@ -329,6 +442,17 @@ export function extractRulesFromReceipt(bundleObj, packBytes, options = {}) {
       };
     }
 
+    if (!REQUIRED_RULE_ID_SET.has(parsed.ruleId)) {
+      return {
+        ok: false,
+        verdict: 'ABSTAIN',
+        reason: 'UNSUPPORTED_RULE_ID',
+        detail: `Unrecognized normative RULE_ID "${parsed.ruleId}" cannot be ignored by a fail-closed host`,
+        editionId: parsed.editionId,
+        pin: packPin,
+      };
+    }
+
     if (editionId === null) {
       editionId = parsed.editionId;
     } else if (editionId !== parsed.editionId) {
@@ -381,6 +505,9 @@ export function extractRulesFromReceipt(bundleObj, packBytes, options = {}) {
       modeChunk.fields.get('OPENING_FLOOR_REQUIRED'),
       'OPENING_FLOOR_REQUIRED'
     );
+    if (settlementMode === 'BILATERAL_SEQUENTIAL' && !openingFloorRequired) {
+      throw new Error('BILATERAL_SEQUENTIAL requires OPENING_FLOOR_REQUIRED=true');
+    }
     const reserveFloorCents = parseStrictNonNegativeInt(
       floorChunk.fields.get('RESERVE_FLOOR_CENTS'),
       'RESERVE_FLOOR_CENTS'

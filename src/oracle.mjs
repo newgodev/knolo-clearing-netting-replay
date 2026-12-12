@@ -7,33 +7,57 @@
  * integer credit compositions in strictly increasing total-budget order (C = 0, 1, 2, ...).
  */
 
-const SCRATCH_BAL = [];
+const MAX_ORACLE_PERMUTATION_LEGS = 8;
 
-function simulateSinglePermutation(initialBalances, legs, order, floor, requireOpeningFloor) {
+function validateOracleRules(rules) {
+  if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
+    throw new Error('Oracle requires a rules object');
+  }
+  if (
+    rules.settlementMode !== 'BILATERAL_SEQUENTIAL' &&
+    rules.settlementMode !== 'MULTILATERAL_SIMULTANEOUS'
+  ) {
+    throw new Error(`Oracle unsupported settlementMode: ${String(rules.settlementMode)}`);
+  }
+  if (typeof rules.openingFloorRequired !== 'boolean') {
+    throw new Error('Oracle requires boolean openingFloorRequired');
+  }
+  if (rules.settlementMode === 'BILATERAL_SEQUENTIAL' && !rules.openingFloorRequired) {
+    throw new Error('Oracle rejects BILATERAL_SEQUENTIAL with openingFloorRequired=false');
+  }
+  if (!Number.isSafeInteger(rules.reserveFloorCents) || rules.reserveFloorCents < 0) {
+    throw new Error(`Oracle invalid reserveFloorCents: ${String(rules.reserveFloorCents)}`);
+  }
+}
+
+function simulateSinglePermutation(bal, initialBalances, legs, order, floor, requireOpeningFloor) {
   const n = initialBalances.length;
   for (let i = 0; i < n; i++) {
     const v = initialBalances[i];
     if (requireOpeningFloor && v < floor) {
       return false;
     }
-    SCRATCH_BAL[i] = v;
+    bal[i] = v;
   }
   for (let step = 0; step < order.length; step++) {
     const leg = legs[order[step]];
-    SCRATCH_BAL[leg.from] -= leg.amountCents;
-    SCRATCH_BAL[leg.to] += leg.amountCents;
-    if (SCRATCH_BAL[leg.from] < floor || SCRATCH_BAL[leg.to] < floor) {
+    bal[leg.from] -= leg.amountCents;
+    bal[leg.to] += leg.amountCents;
+    if (bal[leg.from] < floor || bal[leg.to] < floor) {
       return false;
     }
   }
   for (let i = 0; i < n; i++) {
-    if (SCRATCH_BAL[i] < floor) return false;
+    if (bal[i] < floor) return false;
   }
   return true;
 }
 
 function generatePermutations(k) {
   if (k === 0) return [[]];
+  if (k > MAX_ORACLE_PERMUTATION_LEGS) {
+    throw new Error(`Oracle permutation enumeration exceeds safe bound (k=${k} > ${MAX_ORACLE_PERMUTATION_LEGS})`);
+  }
   const result = [];
   const used = new Array(k).fill(false);
   const current = new Array(k);
@@ -68,10 +92,11 @@ function permutationsFor(k) {
 
 function countValidSequentialOrders(balances, legs, floor, requireOpeningFloor) {
   const perms = permutationsFor(legs.length);
+  const bal = new Array(balances.length);
   let validCount = 0;
   let witness = null;
   for (let p = 0; p < perms.length; p++) {
-    if (simulateSinglePermutation(balances, legs, perms[p], floor, requireOpeningFloor)) {
+    if (simulateSinglePermutation(bal, balances, legs, perms[p], floor, requireOpeningFloor)) {
       validCount++;
       if (witness === null) witness = perms[p];
     }
@@ -81,18 +106,19 @@ function countValidSequentialOrders(balances, legs, floor, requireOpeningFloor) 
 
 function multilateralClears(balances, legs, floor, requireOpeningFloor) {
   const n = balances.length;
+  const bal = new Array(n);
   for (let i = 0; i < n; i++) {
     const v = balances[i];
     if (requireOpeningFloor && v < floor) return false;
-    SCRATCH_BAL[i] = v;
+    bal[i] = v;
   }
   for (let idx = 0; idx < legs.length; idx++) {
     const leg = legs[idx];
-    SCRATCH_BAL[leg.from] -= leg.amountCents;
-    SCRATCH_BAL[leg.to] += leg.amountCents;
+    bal[leg.from] -= leg.amountCents;
+    bal[leg.to] += leg.amountCents;
   }
   for (let i = 0; i < n; i++) {
-    if (SCRATCH_BAL[i] < floor) return false;
+    if (bal[i] < floor) return false;
   }
   return true;
 }
@@ -132,12 +158,13 @@ function bruteForceFindMinCredit(reserves, legs, rules, maxBudget = 60) {
   const F = rules.reserveFloorCents;
   const reqOpen = rules.openingFloorRequired;
   const isSequential = rules.settlementMode === 'BILATERAL_SEQUENTIAL';
+  const bal = new Array(reserves.length);
 
   const checkFeasible = isSequential
     ? (boosted) => {
         const perms = permutationsFor(legs.length);
         for (let p = 0; p < perms.length; p++) {
-          if (simulateSinglePermutation(boosted, legs, perms[p], F, reqOpen)) {
+          if (simulateSinglePermutation(bal, boosted, legs, perms[p], F, reqOpen)) {
             return true;
           }
         }
@@ -170,9 +197,15 @@ function pairwiseLegsFromMatrix(matrix) {
   return legs;
 }
 
-function grossLegsFromRing(ringLegs) {
+function bilateralLegsFromRing(ringLegs) {
   const n = ringLegs.length;
   const legs = [];
+  if (n === 2) {
+    const diff = ringLegs[0] - ringLegs[1];
+    if (diff > 0) legs.push({ from: 0, to: 1, amountCents: diff });
+    else if (diff < 0) legs.push({ from: 1, to: 0, amountCents: -diff });
+    return legs;
+  }
   for (let i = 0; i < n; i++) {
     if (ringLegs[i] > 0) {
       legs.push({ from: i, to: (i + 1) % n, amountCents: ringLegs[i] });
@@ -182,6 +215,7 @@ function grossLegsFromRing(ringLegs) {
 }
 
 function classifyOutcome(reserves, legs, rules, options = {}) {
+  validateOracleRules(rules);
   const { computeMinCredit = true, maxBudget = 60 } = options;
   const F = rules.reserveFloorCents;
   const reqOpen = rules.openingFloorRequired;
@@ -227,13 +261,73 @@ function classifyOutcome(reserves, legs, rules, options = {}) {
   };
 }
 
+/**
+ * Independently verify whether a proposed credit allocation vector clears the batch
+ * via greedy step-by-step leg release (O(k^2)) or simultaneous netting (O(N)), without
+ * enumerating k! permutations. Used as a fast witness verifier for arbitrarily large N.
+ */
+export function oracleVerifyCreditAllocation(batch, rules, creditVector) {
+  validateOracleRules(rules);
+  const reserves = batch.reservesCents;
+  if (!Array.isArray(creditVector) || creditVector.length !== reserves.length) {
+    return { feasible: false, witnessOrder: null };
+  }
+  const boosted = reserves.map((r, i) => r + creditVector[i]);
+  const legs =
+    batch.kind === 'three-bank-matrix'
+      ? pairwiseLegsFromMatrix(batch.matrixCents)
+      : batch.kind === 'ring'
+        ? bilateralLegsFromRing(batch.ringLegsCents)
+        : null;
+  if (!legs) {
+    throw new Error(`Oracle unsupported batch kind: ${String(batch.kind)}`);
+  }
+
+  const F = rules.reserveFloorCents;
+  const reqOpen = rules.openingFloorRequired;
+  if (rules.settlementMode === 'MULTILATERAL_SIMULTANEOUS') {
+    const ok = multilateralClears(boosted, legs, F, reqOpen);
+    return { feasible: ok, witnessOrder: ok ? [] : null };
+  }
+
+  // Greedy simulation: repeatedly fire any unfired leg whose sender stays >= floor
+  const bal = boosted.slice();
+  for (let i = 0; i < bal.length; i++) {
+    if (reqOpen && bal[i] < F) return { feasible: false, witnessOrder: null };
+  }
+  const fired = new Array(legs.length).fill(false);
+  const order = [];
+  for (let round = 0; round < legs.length; round++) {
+    let progressed = false;
+    for (let idx = 0; idx < legs.length; idx++) {
+      if (fired[idx]) continue;
+      const leg = legs[idx];
+      if (bal[leg.from] - leg.amountCents >= F && bal[leg.to] + leg.amountCents >= F) {
+        bal[leg.from] -= leg.amountCents;
+        bal[leg.to] += leg.amountCents;
+        fired[idx] = true;
+        order.push(idx);
+        progressed = true;
+        break;
+      }
+    }
+    if (!progressed) {
+      return { feasible: false, witnessOrder: null };
+    }
+  }
+  for (let i = 0; i < bal.length; i++) {
+    if (bal[i] < F) return { feasible: false, witnessOrder: null };
+  }
+  return { feasible: true, witnessOrder: order };
+}
+
 export function oracleSolveThreeBank(reserves, matrix, rules, options = {}) {
   const legs = pairwiseLegsFromMatrix(matrix);
   return classifyOutcome(reserves, legs, rules, options);
 }
 
 export function oracleSolveRing(reserves, ringLegs, rules, options = {}) {
-  const legs = grossLegsFromRing(ringLegs);
+  const legs = bilateralLegsFromRing(ringLegs);
   return classifyOutcome(reserves, legs, rules, options);
 }
 

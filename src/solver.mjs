@@ -1,7 +1,8 @@
 /**
  * Closed-form algebraic and graph-theoretic clearinghouse settlement solver.
  *
- * All calculations use exact safe integers (cents) with zero floating-point arithmetic.
+ * All calculations use exact safe integers (cents) with zero floating-point arithmetic
+ * and explicit safe-integer overflow checks on every intermediate sum and difference.
  * Shares no implementation logic with src/oracle.mjs.
  */
 
@@ -9,6 +10,7 @@ function assertSafeInt(value, label) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
     throw new Error(`${label} must be a safe integer, got ${String(value)}`);
   }
+  return value;
 }
 
 function assertNonNegSafeInt(value, label, maxValue = Number.MAX_SAFE_INTEGER) {
@@ -19,10 +21,27 @@ function assertNonNegSafeInt(value, label, maxValue = Number.MAX_SAFE_INTEGER) {
   if (value > maxValue) {
     throw new Error(`${label} (${value}) exceeds rule ceiling ${maxValue}`);
   }
+  return value;
+}
+
+function safeAdd(a, b, label) {
+  const sum = a + b;
+  if (!Number.isSafeInteger(sum)) {
+    throw new Error(`Safe integer overflow in ${label}`);
+  }
+  return sum;
+}
+
+function safeSub(a, b, label) {
+  const diff = a - b;
+  if (!Number.isSafeInteger(diff)) {
+    throw new Error(`Safe integer overflow in ${label}`);
+  }
+  return diff;
 }
 
 function validateRules(rules) {
-  if (!rules || typeof rules !== 'object') {
+  if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
     throw new Error('Rules object is required');
   }
   if (
@@ -34,8 +53,37 @@ function validateRules(rules) {
   if (typeof rules.openingFloorRequired !== 'boolean') {
     throw new Error('rules.openingFloorRequired must be boolean');
   }
+  if (rules.settlementMode === 'BILATERAL_SEQUENTIAL' && !rules.openingFloorRequired) {
+    throw new Error('BILATERAL_SEQUENTIAL requires openingFloorRequired=true');
+  }
   assertNonNegSafeInt(rules.reserveFloorCents, 'rules.reserveFloorCents');
-  assertNonNegSafeInt(rules.maxSingleLegCents ?? Number.MAX_SAFE_INTEGER, 'rules.maxSingleLegCents');
+  if (rules.maxSingleLegCents !== undefined) {
+    assertNonNegSafeInt(rules.maxSingleLegCents, 'rules.maxSingleLegCents');
+    if (rules.maxSingleLegCents <= 0) {
+      throw new Error('rules.maxSingleLegCents must be strictly positive');
+    }
+  }
+}
+
+function validateMembers(members, expectedLength) {
+  if (members === undefined) {
+    return Array.from({ length: expectedLength }, (_, idx) => `M${idx}`);
+  }
+  if (!Array.isArray(members) || members.length !== expectedLength) {
+    throw new Error(`batch.members must be an array of length ${expectedLength}`);
+  }
+  const seen = new Set();
+  for (let i = 0; i < expectedLength; i++) {
+    const name = members[i];
+    if (typeof name !== 'string' || name.trim().length === 0) {
+      throw new Error(`batch.members[${i}] must be a non-empty string`);
+    }
+    if (seen.has(name)) {
+      throw new Error(`Duplicate member identifier "${name}" in batch.members`);
+    }
+    seen.add(name);
+  }
+  return members.slice();
 }
 
 /**
@@ -74,27 +122,34 @@ export function solveThreeBankClosedForm(reserves, matrix, rules) {
   }
 
   const F = rules.reserveFloorCents;
+  const in0 = safeAdd(matrix[1][0], matrix[2][0], 'inflow[0]');
+  const out0 = safeAdd(matrix[0][1], matrix[0][2], 'outflow[0]');
+  const in1 = safeAdd(matrix[0][1], matrix[2][1], 'inflow[1]');
+  const out1 = safeAdd(matrix[1][0], matrix[1][2], 'outflow[1]');
+  const in2 = safeAdd(matrix[0][2], matrix[1][2], 'inflow[2]');
+  const out2 = safeAdd(matrix[2][0], matrix[2][1], 'outflow[2]');
+
   const netDelta = [
-    (matrix[1][0] + matrix[2][0]) - (matrix[0][1] + matrix[0][2]),
-    (matrix[0][1] + matrix[2][1]) - (matrix[1][0] + matrix[1][2]),
-    (matrix[0][2] + matrix[1][2]) - (matrix[2][0] + matrix[2][1]),
+    safeSub(in0, out0, 'netDelta[0]'),
+    safeSub(in1, out1, 'netDelta[1]'),
+    safeSub(in2, out2, 'netDelta[2]'),
   ];
   const postReserves = [
-    reserves[0] + netDelta[0],
-    reserves[1] + netDelta[1],
-    reserves[2] + netDelta[2],
+    safeAdd(reserves[0], netDelta[0], 'postReserves[0]'),
+    safeAdd(reserves[1], netDelta[1], 'postReserves[1]'),
+    safeAdd(reserves[2], netDelta[2], 'postReserves[2]'),
   ];
 
-  const totalBefore = reserves[0] + reserves[1] + reserves[2];
-  const totalAfter = postReserves[0] + postReserves[1] + postReserves[2];
+  const totalBefore = safeAdd(safeAdd(reserves[0], reserves[1], 'totalBefore'), reserves[2], 'totalBefore');
+  const totalAfter = safeAdd(safeAdd(postReserves[0], postReserves[1], 'totalAfter'), postReserves[2], 'totalAfter');
   if (totalBefore !== totalAfter) {
     throw new Error(`Cash conservation violated: before=${totalBefore}, after=${totalAfter}`);
   }
 
   // Pairwise bilateral nets along (0->1), (1->2), (2->0)
-  const b01 = matrix[0][1] - matrix[1][0];
-  const b12 = matrix[1][2] - matrix[2][1];
-  const b20 = matrix[2][0] - matrix[0][2];
+  const b01 = safeSub(matrix[0][1], matrix[1][0], 'b01');
+  const b12 = safeSub(matrix[1][2], matrix[2][1], 'b12');
+  const b20 = safeSub(matrix[2][0], matrix[0][2], 'b20');
 
   const bilateralLegs = [];
   if (b01 > 0) bilateralLegs.push({ from: 0, to: 1, amountCents: b01 });
@@ -116,11 +171,13 @@ export function solveThreeBankClosedForm(reserves, matrix, rules) {
 
   const d = [0, 0, 0];
   for (let i = 0; i < 3; i++) {
-    const postShortfall = Math.max(0, F - postReserves[i]);
-    const openShortfall = rules.openingFloorRequired ? Math.max(0, F - reserves[i]) : 0;
+    const postShortfall = Math.max(0, safeSub(F, postReserves[i], `postShortfall[${i}]`));
+    const openShortfall = rules.openingFloorRequired
+      ? Math.max(0, safeSub(F, reserves[i], `openShortfall[${i}]`))
+      : 0;
     d[i] = Math.max(openShortfall, postShortfall);
   }
-  const solvencyCreditCents = d[0] + d[1] + d[2];
+  const solvencyCreditCents = safeAdd(safeAdd(d[0], d[1], 'solvencyCreditCents'), d[2], 'solvencyCreditCents');
 
   if (rules.settlementMode === 'MULTILATERAL_SIMULTANEOUS') {
     const verdict = solvencyCreditCents === 0 ? 'SETTLED' : 'BLOCKED_SOLVENCY';
@@ -142,11 +199,19 @@ export function solveThreeBankClosedForm(reserves, matrix, rules) {
     };
   }
 
-  // BILATERAL_SEQUENTIAL mode
+  // BILATERAL_SEQUENTIAL mode (openingFloorRequired is guaranteed true)
   const k = bilateralLegs.length;
   const totalPermutations = k === 0 ? 1 : k === 1 ? 1 : k === 2 ? 2 : 6;
-  const hInit = [reserves[0] - F, reserves[1] - F, reserves[2] - F];
-  const hBoost = [reserves[0] + d[0] - F, reserves[1] + d[1] - F, reserves[2] + d[2] - F];
+  const hInit = [
+    safeSub(reserves[0], F, 'hInit[0]'),
+    safeSub(reserves[1], F, 'hInit[1]'),
+    safeSub(reserves[2], F, 'hInit[2]'),
+  ];
+  const hBoost = [
+    safeSub(safeAdd(reserves[0], d[0], 'boosted[0]'), F, 'hBoost[0]'),
+    safeSub(safeAdd(reserves[1], d[1], 'boosted[1]'), F, 'hBoost[1]'),
+    safeSub(safeAdd(reserves[2], d[2], 'boosted[2]'), F, 'hBoost[2]'),
+  ];
   const creditAllocation = [...d];
 
   let gridlockSupplementCents = 0;
@@ -157,9 +222,9 @@ export function solveThreeBankClosedForm(reserves, matrix, rules) {
     const out = isClockwiseCycle ? [b01, b12, b20] : [-b20, -b01, -b12];
 
     let bestBank = 0;
-    let bestNeed = Math.max(0, out[0] - hBoost[0]);
+    let bestNeed = Math.max(0, safeSub(out[0], hBoost[0], 'gridlockNeed[0]'));
     for (let i = 1; i < 3; i++) {
-      const need = Math.max(0, out[i] - hBoost[i]);
+      const need = Math.max(0, safeSub(out[i], hBoost[i], `gridlockNeed[${i}]`));
       if (need < bestNeed) {
         bestNeed = need;
         bestBank = i;
@@ -167,7 +232,11 @@ export function solveThreeBankClosedForm(reserves, matrix, rules) {
     }
     gridlockSupplementCents = bestNeed;
     if (gridlockSupplementCents > 0) {
-      creditAllocation[bestBank] += gridlockSupplementCents;
+      creditAllocation[bestBank] = safeAdd(
+        creditAllocation[bestBank],
+        gridlockSupplementCents,
+        `creditAllocation[${bestBank}]`
+      );
     }
 
     if (solvencyCreditCents === 0) {
@@ -207,7 +276,7 @@ export function solveThreeBankClosedForm(reserves, matrix, rules) {
     }
   }
 
-  const minCreditCents = solvencyCreditCents + gridlockSupplementCents;
+  const minCreditCents = safeAdd(solvencyCreditCents, gridlockSupplementCents, 'minCreditCents');
   const verdict =
     solvencyCreditCents > 0
       ? 'BLOCKED_SOLVENCY'
@@ -236,16 +305,19 @@ export function solveThreeBankClosedForm(reserves, matrix, rules) {
 /**
  * Closed-form N-bank Ring Clearing Theorem solver (for any N >= 2).
  *
- * Directed ring: member i pays ringLegs[i] to member (i + 1) mod N.
- * When all ringLegs[i] > 0 (strict cycle):
- *   - MULTILATERAL_SIMULTANEOUS settles iff all post-settlement headrooms >= 0
- *     (and opening headrooms >= 0 if openingFloorRequired).
- *   - BILATERAL_SEQUENTIAL settles iff all opening and post-settlement headrooms >= 0
- *     AND there exists k with opening headroom >= ringLegs[k].
- *   - Minimum total credit under BILATERAL_SEQUENTIAL is
- *     sum_i d_i + min_k max(0, ringLegs[k] - (reserves[k] + d_k - F)).
- * When any ringLegs[i] === 0, the positive legs form an acyclic union of paths, so
- * gridlockSupplementCents === 0.
+ * Directed ring: member i submits gross instruction ringLegs[i] to member (i + 1) mod N.
+ * - For N === 2, the two legs share the single unordered pair {0, 1} and therefore
+ *   undergo pairwise bilateral netting into at most one net leg (never gridlocks).
+ * - For N >= 3, every edge {i, (i + 1) mod N} is a distinct unordered pair.
+ *   When all ringLegs[i] > 0 (strict N-cycle):
+ *     * MULTILATERAL_SIMULTANEOUS settles iff all post-settlement headrooms >= 0
+ *       (and opening headrooms >= 0 if openingFloorRequired).
+ *     * BILATERAL_SEQUENTIAL settles iff all opening and post-settlement headrooms >= 0
+ *       AND there exists k with opening headroom >= ringLegs[k].
+ *     * Minimum total credit under BILATERAL_SEQUENTIAL is
+ *       sum_i d_i + min_k max(0, ringLegs[k] - (reserves[k] + d_k - F)).
+ *   When any ringLegs[i] === 0, the positive legs form an acyclic union of paths, so
+ *   gridlockSupplementCents === 0.
  */
 export function solveRingClosedForm(reserves, ringLegs, rules) {
   validateRules(rules);
@@ -267,35 +339,46 @@ export function solveRingClosedForm(reserves, ringLegs, rules) {
 
   const netDelta = new Array(N);
   const postReserves = new Array(N);
-  const bilateralLegs = [];
   let totalBefore = 0;
   let totalAfter = 0;
 
   for (let i = 0; i < N; i++) {
     const prev = (i + N - 1) % N;
-    const next = (i + 1) % N;
-    netDelta[i] = ringLegs[prev] - ringLegs[i];
-    postReserves[i] = reserves[i] + netDelta[i];
-    totalBefore += reserves[i];
-    totalAfter += postReserves[i];
-    if (ringLegs[i] > 0) {
-      bilateralLegs.push({ from: i, to: next, amountCents: ringLegs[i] });
-    }
+    netDelta[i] = safeSub(ringLegs[prev], ringLegs[i], `netDelta[${i}]`);
+    postReserves[i] = safeAdd(reserves[i], netDelta[i], `postReserves[${i}]`);
+    totalBefore = safeAdd(totalBefore, reserves[i], 'totalBefore');
+    totalAfter = safeAdd(totalAfter, postReserves[i], 'totalAfter');
   }
   if (totalBefore !== totalAfter) {
     throw new Error(`Cash conservation violated: before=${totalBefore}, after=${totalAfter}`);
   }
 
-  const isStrictCycle = bilateralLegs.length === N;
+  // Pairwise bilateral netting: N=2 collapses mutual pair {0,1}; N>=3 pairs are distinct.
+  const bilateralLegs = [];
+  if (N === 2) {
+    const net01 = safeSub(ringLegs[0], ringLegs[1], 'net01');
+    if (net01 > 0) bilateralLegs.push({ from: 0, to: 1, amountCents: net01 });
+    else if (net01 < 0) bilateralLegs.push({ from: 1, to: 0, amountCents: -net01 });
+  } else {
+    for (let i = 0; i < N; i++) {
+      if (ringLegs[i] > 0) {
+        bilateralLegs.push({ from: i, to: (i + 1) % N, amountCents: ringLegs[i] });
+      }
+    }
+  }
+
+  const isStrictCycle = N >= 3 && bilateralLegs.length === N;
   const topology = isStrictCycle ? `DIRECTED_${N}_CYCLE` : 'ACYCLIC_PATHS';
 
   const d = new Array(N);
   let solvencyCreditCents = 0;
   for (let i = 0; i < N; i++) {
-    const postShortfall = Math.max(0, F - postReserves[i]);
-    const openShortfall = rules.openingFloorRequired ? Math.max(0, F - reserves[i]) : 0;
+    const postShortfall = Math.max(0, safeSub(F, postReserves[i], `postShortfall[${i}]`));
+    const openShortfall = rules.openingFloorRequired
+      ? Math.max(0, safeSub(F, reserves[i], `openShortfall[${i}]`))
+      : 0;
     d[i] = Math.max(openShortfall, postShortfall);
-    solvencyCreditCents += d[i];
+    solvencyCreditCents = safeAdd(solvencyCreditCents, d[i], 'solvencyCreditCents');
   }
 
   if (rules.settlementMode === 'MULTILATERAL_SIMULTANEOUS') {
@@ -321,9 +404,13 @@ export function solveRingClosedForm(reserves, ringLegs, rules) {
 
   if (isStrictCycle) {
     let bestBank = 0;
-    let bestNeed = Math.max(0, ringLegs[0] - (reserves[0] + d[0] - F));
+    let bestNeed = Math.max(
+      0,
+      safeSub(ringLegs[0], safeSub(safeAdd(reserves[0], d[0], 'boosted[0]'), F, 'hBoost[0]'), 'gridlockNeed[0]')
+    );
     for (let i = 1; i < N; i++) {
-      const need = Math.max(0, ringLegs[i] - (reserves[i] + d[i] - F));
+      const hBoostI = safeSub(safeAdd(reserves[i], d[i], `boosted[${i}]`), F, `hBoost[${i}]`);
+      const need = Math.max(0, safeSub(ringLegs[i], hBoostI, `gridlockNeed[${i}]`));
       if (need < bestNeed) {
         bestNeed = need;
         bestBank = i;
@@ -331,11 +418,15 @@ export function solveRingClosedForm(reserves, ringLegs, rules) {
     }
     gridlockSupplementCents = bestNeed;
     if (gridlockSupplementCents > 0) {
-      creditAllocation[bestBank] += gridlockSupplementCents;
+      creditAllocation[bestBank] = safeAdd(
+        creditAllocation[bestBank],
+        gridlockSupplementCents,
+        `creditAllocation[${bestBank}]`
+      );
     }
   }
 
-  const minCreditCents = solvencyCreditCents + gridlockSupplementCents;
+  const minCreditCents = safeAdd(solvencyCreditCents, gridlockSupplementCents, 'minCreditCents');
   const verdict =
     solvencyCreditCents > 0
       ? 'BLOCKED_SOLVENCY'
@@ -360,21 +451,28 @@ export function solveRingClosedForm(reserves, ringLegs, rules) {
 }
 
 export function evaluateBatch(batch, rules) {
-  if (!batch || typeof batch !== 'object') {
+  if (!batch || typeof batch !== 'object' || Array.isArray(batch)) {
     throw new Error('Batch definition object is required');
   }
+  if (batch.batchId !== undefined && (typeof batch.batchId !== 'string' || batch.batchId.trim().length === 0)) {
+    throw new Error('batch.batchId must be a non-empty string when provided');
+  }
   if (batch.kind === 'three-bank-matrix') {
+    const solved = solveThreeBankClosedForm(batch.reservesCents, batch.matrixCents, rules);
+    const members = validateMembers(batch.members, 3);
     return {
       batchId: batch.batchId ?? 'unnamed-three-bank',
-      members: batch.members ?? ['M0', 'M1', 'M2'],
-      ...solveThreeBankClosedForm(batch.reservesCents, batch.matrixCents, rules),
+      members,
+      ...solved,
     };
   }
   if (batch.kind === 'ring') {
+    const solved = solveRingClosedForm(batch.reservesCents, batch.ringLegsCents, rules);
+    const members = validateMembers(batch.members, batch.reservesCents.length);
     return {
       batchId: batch.batchId ?? 'unnamed-ring',
-      members: batch.members ?? batch.reservesCents.map((_, idx) => `M${idx}`),
-      ...solveRingClosedForm(batch.reservesCents, batch.ringLegsCents, rules),
+      members,
+      ...solved,
     };
   }
   throw new Error(`Unsupported batch kind: ${String(batch.kind)}`);

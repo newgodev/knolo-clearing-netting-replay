@@ -57,14 +57,15 @@ All three `.v5` images are built deterministically with published `@knolo/box@0.
 | `edition-b` (`multilateral-ring-2026`) | `proof/edition-b.v5` | 3 | 6625 | `57771a07883990d07b245938f4f6eba89d94e3de94426757b1450007219c9805` | `sha256-4e8186477a0d84c308c784d628438e19dd07a5147e34d5f9c2af8f156e43c804` |
 | `edition-incomplete` (`multilateral-incomplete-2026`) | `proof/edition-incomplete.v5` | 2 | 4164 | `951c2fb7b994fe83b719cad6ea2816b16be091398f7523d523249754ff6d73d3` | `sha256-2d84f9f5a3b699515d5c388cd7eced1dc4fbfc0b4bf1b96eb66a912ae8e9387b` |
 
-## Independent Solver vs Brute-Force Oracle (`112,196` Combinatorial States)
+## Independent Solver vs Brute-Force Oracle (`113,492` Combinatorial States)
 
-All arithmetic uses exact safe integers in cents. The closed-form solver (`src/solver.mjs`) and brute-force reference oracle (`src/oracle.mjs`) share zero code:
+All arithmetic uses exact safe integers in cents with explicit overflow checks. The closed-form solver (`src/solver.mjs`) and brute-force reference oracle (`src/oracle.mjs`) share zero code:
 
 - **3-Bank Oriented-Triangle Theorem (`46,656` exhaustive states)**: Pairwise bilateral netting on 3 banks yields either an acyclic DAG (zero gridlock) or a directed 3-cycle where sequential settlement succeeds iff all opening/post-netting floors hold and at least one member has opening headroom `>=` its outgoing cycle leg. The exact number of surviving permutations is `s * (s + 1) / 2` where `s` is the number of able initiators, and minimum total credit is `sum(d_i) + min_k max(0, out_k - (R_k + d_k - F))`. Every one of the `46,656` states (with mutual gross offsets exercising bilateral cancellation) is cross-checked across both editions (`93,312` evaluations) against literal step-by-step simulation of all `k!` permutations and unpruned minimal-budget integer composition search.
 - **4-Bank Clearing Ring Theorem (`65,536` exhaustive states)**: Every one of the `4^4 * 4^4 = 65,536` reserve/leg tuples (including degenerate acyclic paths and strict 4-cycles) is cross-checked across both editions (`131,072` evaluations) against literal simulation of all `4! = 24` permutations and unpruned 4-variable integer credit composition search.
+- **2-Bank Pairwise Bilateral Cancellation (`1,296` exhaustive states)**: Every one of the `6^2 * 6^2 = 1,296` 2-bank reserve/leg pairs confirms mutual pairwise netting collapses into at most one net leg with zero false gridlocks across both editions (`2,592` evaluations).
 - **5-Bank Ring Cases (`4` states, `5! = 120` permutations/state)**: Verifies `N = 5` gridlock, single-initiator unlock, zero-leg cycle breaking, and solvency shortfall.
-- **Combined runtime**: All `112,196` combinatorial states (`224,392` dual-edition checks) complete with **zero discrepancies in ~1.5 seconds** on Node 22.
+- **Combined runtime**: All `113,492` combinatorial states (`226,984` dual-edition checks) complete with **zero discrepancies in ~1.5 seconds** on Node 22.
 
 ## Verification Outputs (`@knolo/cli@6.2.11`)
 
@@ -148,7 +149,7 @@ node node_modules/@knolo/cli/bin/knolo.mjs receipt cite proof/edition-a.receipt.
 - `src/oracle.mjs` — Independent brute-force permutation and integer-composition credit oracle (zero shared logic).
 - `src/knolo-harness.mjs` — Published `@knolo/box@0.1.2`, `@knolo/mcp@0.2.4` stdio JSON-RPC client, and `@knolo/cli@6.2.11` wrappers.
 - `host.mjs` — Standalone fail-closed verifying host CLI (exit `0` on verified verdict; exit `1` on tamper, edition swap, or missing required rule).
-- `demo.mjs`, `replay.mjs`, `test.mjs` — End-to-end demo, byte-identical rebuild + tamper/swap verification, and `112,196`-state test suite.
+- `demo.mjs`, `replay.mjs`, `test.mjs` — End-to-end demo, byte-identical rebuild + tamper/swap verification, and `113,492`-state test suite.
 - `proof/` — Committed `.v5` packs, policies, redacted receipts, `pins.json`, and verbatim `output.json`.
 
 ## License and Disclosure
