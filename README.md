@@ -2,6 +2,8 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
+> **Offline Interactive Forensic Viewer:** Open [`index.html`](index.html) locally in any browser (zero server, zero external requests, `file://`-ready) and press **Trigger Edition-Swap Trap** to inspect live browser SHA-256 verification of the pinned `.v5` packs and receipts, trigger silent edition-swap / truncated-receipt / tamper traps, and edit bank exposures live against the in-browser closed-form solver and brute-force permutation oracle.
+
 **Can a clearing batch settle without central-bank intraday credit?**
 
 Three clearing members (`ALDER`, `BIRCH`, `CEDAR`) open with reserves `[110, 100, 95]` cents against a mandatory `40`-cent reserve floor and submit six gross bilateral payment instructions whose pairwise nets form a directed ring (`ALDER -> BIRCH: 80`, `BIRCH -> CEDAR: 75`, `CEDAR -> ALDER: 70`).
@@ -26,6 +28,7 @@ npm ci --ignore-scripts --no-audit --no-fund
 npm run demo
 npm test
 npm run verify
+npm run replay
 ```
 
 ### Direct Host CLI Checks (Exit 0 vs Intentional Exit 1)
@@ -149,7 +152,8 @@ node node_modules/@knolo/cli/bin/knolo.mjs receipt cite proof/edition-a.receipt.
 - `src/oracle.mjs` — Independent brute-force permutation and integer-composition credit oracle (zero shared logic).
 - `src/knolo-harness.mjs` — Published `@knolo/box@0.1.2`, `@knolo/mcp@0.2.4` stdio JSON-RPC client, and `@knolo/cli@6.2.11` wrappers.
 - `host.mjs` — Standalone fail-closed verifying host CLI (exit `0` on verified verdict; exit `1` on tamper, edition swap, or missing required rule).
-- `demo.mjs`, `replay.mjs`, `test.mjs` — End-to-end demo, byte-identical rebuild + tamper/swap verification, and `113,492`-state test suite.
+- `index.html`, `scripts/build-viewer.mjs`, `scripts/viewer-template.html` — Zero-dependency, 100%-offline interactive forensic viewer deterministically built and byte-synced from committed `proof/` and `batches/`.
+- `demo.mjs`, `replay.mjs`, `test.mjs`, `viewer.test.mjs` — End-to-end demo, byte-identical rebuild + tamper/swap verification, `113,492`-state solver-vs-oracle suite, and offline viewer sync/integrity tests.
 - `proof/` — Committed `.v5` packs, policies, redacted receipts, `pins.json`, and verbatim `output.json`.
 
 ## License and Disclosure

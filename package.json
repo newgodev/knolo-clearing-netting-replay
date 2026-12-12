@@ -3,16 +3,19 @@
   "private": true,
   "type": "module",
   "version": "1.0.0",
-  "description": "Dual-edition clearinghouse settlement netting and abstention replay Knowledge Pack with verified Knolo V5 receipts and 100,000+ state brute-force oracle.",
+  "description": "Dual-edition clearinghouse settlement netting and abstention replay Knowledge Pack with verified Knolo V5 receipts, offline forensic viewer, and 113,492-state brute-force oracle.",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "node replay.mjs --build",
+    "build": "node replay.mjs --build && node scripts/build-viewer.mjs",
+    "build:viewer": "node scripts/build-viewer.mjs",
+    "check:viewer": "node scripts/build-viewer.mjs --check",
     "demo": "node demo.mjs",
-    "test": "node --test test.mjs",
-    "verify": "node replay.mjs"
+    "replay": "node replay.mjs",
+    "test": "node --test test.mjs viewer.test.mjs",
+    "verify": "node replay.mjs && node scripts/build-viewer.mjs --check"
   },
   "dependencies": {
     "@knolo/box": "0.1.2",
