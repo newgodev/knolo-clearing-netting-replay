@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-> **Offline Interactive Forensic Viewer:** Open [`index.html`](index.html) locally in any browser (zero server, zero external requests, `file://`-ready) and press **Trigger Edition-Swap Trap** to inspect live browser SHA-256 verification of the pinned `.v5` packs and receipts, trigger silent edition-swap / truncated-receipt / tamper traps, and edit bank exposures live against the in-browser closed-form solver and brute-force permutation oracle.
+> **Offline Interactive Forensic Viewer:** Open [`index.html`](index.html) locally in any browser (zero server, zero external requests, strict CSP, `file://`-ready) and press **Trigger Edition-Swap Trap**. In-browser pure-JS SHA-256 verifies `.v5` pack `byteSha256`, raw receipt `bundleSha256`, binary `KNLOV5` superblocks (`knolo:superblock:v1`), all 3 `KSEG` segment digests (`knolo:segment:v1`), and live `commitDigest -> stateRoot` derivation alongside the closed-form solver and brute-force permutation oracle; run `npm run replay` locally for full `@knolo/cli` CBOR object/query/policy Merkle replay.
 
 **Can a clearing batch settle without central-bank intraday credit?**
 

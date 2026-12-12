@@ -226,7 +226,7 @@ export function computeCombinatorialSummary() {
       crossPackSwapsRejected: 8,
       oneBytePackTampersRejected: 3,
       receiptTamperRejected: 1,
-      redactedReceiptMutationsRejected: 14,
+      hostReceiptGuardChecks: 14,
     },
   };
 }
@@ -256,8 +256,6 @@ export async function collectProofBundle() {
           ? Buffer.from(obj.bytes)
           : Buffer.from(String(obj.content ?? obj.text ?? ''), 'utf8');
       objects[obj.id] = {
-        id: obj.id,
-        kind: obj.kind,
         byteLength: rawBytes.length,
         content: rawBytes.toString('utf8'),
       };
@@ -266,10 +264,7 @@ export async function collectProofBundle() {
     packs[key] = {
       key,
       editionId: pin.editionId,
-      title: pin.title,
       packFile: pin.pack,
-      policyFile: pin.policy,
-      license: pin.license,
       sha256: actualSha,
       stateRoot: mounted.stateRoot,
       bytes: packBytes.length,
@@ -296,19 +291,15 @@ export async function collectProofBundle() {
     assert.equal(bundleObj.pack.stateRoot, recMeta.verify.stateRoot);
 
     receipts[name] = {
-      name,
       editionKey: recMeta.editionKey,
       bundleFile: recMeta.bundleFile,
-      packFile: recMeta.packFile,
       query: recMeta.query,
       limit: recMeta.limit,
-      retrievedRuleIds: recMeta.retrievedRuleIds,
       missingRuleIds: recMeta.missingRuleIds,
       bundleSha256: computedBundleSha256,
       verify: recMeta.verify,
       cite: recMeta.cite,
       raw: rawText,
-      bundle: bundleObj,
     };
   }
 
@@ -320,14 +311,10 @@ export async function collectProofBundle() {
 
   return {
     meta: {
-      name: pkg.name,
-      version: pkg.version,
-      license: pkg.license,
       canonicalQuery: CANONICAL_QUERY,
       dependencies: pkg.dependencies,
     },
     pins,
-    output,
     packs,
     receipts,
     batches,
@@ -351,9 +338,9 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve
 if (isMain) {
   const html = await buildViewerHtml();
   if (process.argv.includes('--check')) {
-    const existing = (await readFile(VIEWER_PATH, 'utf8')).replace(/\r\n/g, '\n');
+    const existing = await readFile(VIEWER_PATH, 'utf8');
     if (existing !== html) {
-      console.error('index.html is out of sync with proof/, batches/, and scripts/viewer-template.html. Run: npm run build:viewer');
+      console.error('index.html is out of sync (or has non-LF line endings) vs proof/, batches/, and scripts/viewer-template.html. Run: npm run build:viewer');
       process.exit(1);
     }
     console.log(`Verified index.html matches deterministic build byte-for-byte (${Buffer.byteLength(html, 'utf8')} bytes).`);
